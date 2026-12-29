@@ -1,0 +1,411 @@
+//! Static type checker. Runs over the whole program before anything executes.
+
+use crate::ast::*;
+use crate::builtins;
+use crate::error::{Error, Span};
+use std::collections::{HashMap, HashSet};
+
+/// Scope stack of variable types. Cheap enough to clone for REPL rollback.
+#[derive(Clone)]
+pub struct TypeEnv {
+    scopes: Vec<HashMap<String, Type>>,
+    /// Expected return type of each enclosing function.
+    ret_stack: Vec<Type>,
+    /// Number of enclosing loops in the current function (for `break` / `continue`).
+    loop_depth: usize,
+}
+
+impl TypeEnv {
+    pub fn with_builtins() -> Self {
+        let root = builtins::NATIVES
+            .iter()
+            .map(|n| (n.name.to_string(), Type::Builtin(n.name)))
+            .collect();
+        Self {
+            scopes: vec![root],
+            ret_stack: Vec::new(),
+            loop_depth: 0,
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    pub fn define(&mut self, name: String, ty: Type) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, ty);
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Type> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+}
+
+/// Check a program; returns the type of its last statement.
+pub fn check_program(stmts: &[Stmt], tenv: &mut TypeEnv) -> Result<Type, Error> {
+    check_block(stmts, tenv)
+}
+
+/// Define the signatures of every function declared directly in this block before
+/// checking it, so functions can call ones declared later (mutual recursion, P0-4).
+/// The evaluator hoists the same way.
+pub fn hoist(stmts: &[Stmt], tenv: &mut TypeEnv) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for stmt in stmts {
+        if let StmtKind::Fn(decl) = &stmt.kind {
+            let name = decl.name.clone().unwrap_or_default();
+            if !seen.insert(name.clone()) {
+                return Err(Error::ty(
+                    stmt.span,
+                    format!("function '{name}' is defined twice in the same block"),
+                ));
+            }
+            tenv.define(name, decl.signature());
+        }
+    }
+    Ok(())
+}
+
+fn check_block(stmts: &[Stmt], tenv: &mut TypeEnv) -> Result<Type, Error> {
+    hoist(stmts, tenv)?;
+    let mut last = Type::Nil;
+    for stmt in stmts {
+        last = check_stmt(stmt, tenv)?;
+    }
+    Ok(last)
+}
+
+fn check_scoped(stmts: &[Stmt], tenv: &mut TypeEnv) -> Result<Type, Error> {
+    tenv.push_scope();
+    let r = check_block(stmts, tenv);
+    tenv.pop_scope();
+    r
+}
+
+/// Do all paths through the block end in `return`?
+fn always_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => always_returns(then_branch) && always_returns(else_branch),
+        _ => false,
+    })
+}
+
+fn check_fn_body(decl: &FnDecl, tenv: &mut TypeEnv) -> Result<(), Error> {
+    let ret = decl.ret_ty.clone().unwrap_or(Type::Any);
+    tenv.push_scope();
+    for p in &decl.params {
+        tenv.define(p.name.clone(), p.ty.clone().unwrap_or(Type::Any));
+    }
+    tenv.ret_stack.push(ret.clone());
+    let saved_loops = std::mem::replace(&mut tenv.loop_depth, 0);
+    let res = check_block(&decl.body, tenv);
+    tenv.loop_depth = saved_loops;
+    tenv.ret_stack.pop();
+    tenv.pop_scope();
+
+    let last = res?;
+    // Without a final `return`, the value of the last statement is returned.
+    if ret != Type::Nil && ret != Type::Any && !always_returns(&decl.body) && !ret.is_compatible(&last) {
+        let name = decl.name.as_deref().unwrap_or("<fn>");
+        return Err(Error::ty(
+            decl.span,
+            format!("function '{name}' must return {ret}, but its body can end with {last}"),
+        ));
+    }
+    Ok(())
+}
+
+fn expect_bool(what: &str, cond: &Expr, tenv: &mut TypeEnv) -> Result<(), Error> {
+    let t = check_expr(cond, tenv)?;
+    if Type::Bool.is_compatible(&t) {
+        Ok(())
+    } else {
+        Err(Error::ty(cond.span, format!("{what} condition expects bool, got {t}")))
+    }
+}
+
+pub fn check_stmt(stmt: &Stmt, tenv: &mut TypeEnv) -> Result<Type, Error> {
+    match &stmt.kind {
+        StmtKind::Let { name, ty, expr, .. } => {
+            let val_ty = check_expr(expr, tenv)?;
+            let final_ty = match ty {
+                Some(expected) if !expected.is_compatible(&val_ty) => {
+                    return Err(Error::ty(
+                        expr.span,
+                        format!("variable '{name}' expects {expected}, got {val_ty}"),
+                    ));
+                }
+                Some(expected) => expected.clone(),
+                None => val_ty,
+            };
+            tenv.define(name.clone(), final_ty);
+            Ok(Type::Nil)
+        }
+        StmtKind::Assign { target, op, value } => {
+            let (target_ty, what) = match &target.kind {
+                ExprKind::Ident { name, .. } => (
+                    tenv.get(name)
+                        .cloned()
+                        .ok_or_else(|| Error::ty(target.span, format!("undefined variable '{name}'")))?,
+                    format!("'{name}'"),
+                ),
+                ExprKind::Index { target: base, .. } => {
+                    if check_expr(base, tenv)? == Type::Str {
+                        return Err(Error::ty(target.span, "strings are immutable"));
+                    }
+                    (check_expr(target, tenv)?, "element".to_string())
+                }
+                _ => return Err(Error::ty(target.span, "invalid assignment target")),
+            };
+            let value_ty = check_expr(value, tenv)?;
+            let result_ty = match op {
+                Some(op) => binary_type(*op, &target_ty, &value_ty, stmt.span)?,
+                None => value_ty,
+            };
+            if !target_ty.is_compatible(&result_ty) {
+                return Err(Error::ty(
+                    value.span,
+                    format!("cannot assign {result_ty} to {what} of type {target_ty}"),
+                ));
+            }
+            Ok(Type::Nil)
+        }
+        StmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expect_bool("if", cond, tenv)?;
+            check_scoped(then_branch, tenv)?;
+            check_scoped(else_branch, tenv)?;
+            Ok(Type::Nil)
+        }
+        StmtKind::While { cond, body } => {
+            expect_bool("while", cond, tenv)?;
+            tenv.loop_depth += 1;
+            let r = check_scoped(body, tenv);
+            tenv.loop_depth -= 1;
+            r?;
+            Ok(Type::Nil)
+        }
+        StmtKind::For { var, iter, body } => {
+            let var_ty = match iter {
+                ForIter::Range(start, end) => {
+                    for bound in [start, end] {
+                        let t = check_expr(bound, tenv)?;
+                        if !Type::Int.is_compatible(&t) {
+                            return Err(Error::ty(bound.span, format!("range bounds must be int, got {t}")));
+                        }
+                    }
+                    Type::Int
+                }
+                ForIter::Each(collection) => match check_expr(collection, tenv)? {
+                    Type::List(t) => *t,
+                    Type::Map(k, _) => *k,
+                    Type::Str => Type::Str,
+                    Type::Any => Type::Any,
+                    other => {
+                        return Err(Error::ty(collection.span, format!("cannot iterate over {other}")))
+                    }
+                },
+            };
+            tenv.push_scope();
+            tenv.define(var.clone(), var_ty);
+            tenv.loop_depth += 1;
+            let r = check_block(body, tenv);
+            tenv.loop_depth -= 1;
+            tenv.pop_scope();
+            r?;
+            Ok(Type::Nil)
+        }
+        StmtKind::Fn(decl) => {
+            tenv.define(decl.name.clone().unwrap_or_default(), decl.signature());
+            check_fn_body(decl, tenv)?;
+            Ok(Type::Nil)
+        }
+        StmtKind::Return(expr) => {
+            let expected = tenv
+                .ret_stack
+                .last()
+                .cloned()
+                .ok_or_else(|| Error::ty(stmt.span, "'return' outside of a function"))?;
+            let (actual, span) = match expr {
+                Some(e) => (check_expr(e, tenv)?, e.span),
+                None => (Type::Nil, stmt.span),
+            };
+            if !expected.is_compatible(&actual) {
+                return Err(Error::ty(span, format!("return expects {expected}, got {actual}")));
+            }
+            Ok(Type::Nil)
+        }
+        StmtKind::Break | StmtKind::Continue => {
+            if tenv.loop_depth == 0 {
+                let word = if matches!(stmt.kind, StmtKind::Break) { "break" } else { "continue" };
+                return Err(Error::ty(stmt.span, format!("'{word}' outside of a loop")));
+            }
+            Ok(Type::Nil)
+        }
+        StmtKind::Expr(expr) => check_expr(expr, tenv),
+    }
+}
+
+/// Element type of a list / map literal: the common type, or `any` if they differ.
+fn unify(types: impl IntoIterator<Item = Type>) -> Type {
+    let mut iter = types.into_iter();
+    let Some(first) = iter.next() else { return Type::Any };
+    if iter.all(|t| t == first) {
+        first
+    } else {
+        Type::Any
+    }
+}
+
+pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
+    let span = expr.span;
+    match &expr.kind {
+        ExprKind::Int(_) => Ok(Type::Int),
+        ExprKind::Float(_) => Ok(Type::Float),
+        ExprKind::Bool(_) => Ok(Type::Bool),
+        ExprKind::Str(_) => Ok(Type::Str),
+        ExprKind::Nil => Ok(Type::Nil),
+        ExprKind::Ident { name, .. } => tenv
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::ty(span, format!("undefined variable '{name}'"))),
+        ExprKind::List(items) => {
+            let mut types = Vec::with_capacity(items.len());
+            for item in items {
+                types.push(check_expr(item, tenv)?);
+            }
+            Ok(Type::List(Box::new(unify(types))))
+        }
+        ExprKind::Map(entries) => {
+            let (mut keys, mut vals) = (Vec::new(), Vec::new());
+            for (k, v) in entries {
+                let kt = check_expr(k, tenv)?;
+                if !kt.is_hashable() {
+                    return Err(Error::ty(k.span, format!("map keys must be int, str or bool, got {kt}")));
+                }
+                keys.push(kt);
+                vals.push(check_expr(v, tenv)?);
+            }
+            Ok(Type::Map(Box::new(unify(keys)), Box::new(unify(vals))))
+        }
+        ExprKind::Index { target, index } => {
+            let t = check_expr(target, tenv)?;
+            let i = check_expr(index, tenv)?;
+            let need = |want: &Type| {
+                if want.is_compatible(&i) {
+                    Ok(())
+                } else {
+                    Err(Error::ty(index.span, format!("index expects {want}, got {i}")))
+                }
+            };
+            match t {
+                Type::List(elem) => need(&Type::Int).map(|_| *elem),
+                Type::Str => need(&Type::Int).map(|_| Type::Str),
+                Type::Map(k, v) => need(&*k).map(|_| *v),
+                Type::Any => Ok(Type::Any),
+                other => Err(Error::ty(target.span, format!("cannot index into {other}"))),
+            }
+        }
+        ExprKind::Lambda(decl) => {
+            check_fn_body(decl, tenv)?;
+            Ok(decl.signature())
+        }
+        ExprKind::Unary { op, rhs } => {
+            let t = check_expr(rhs, tenv)?;
+            match (op, &t) {
+                (UnOp::Neg, Type::Int | Type::Float | Type::Any) => Ok(t),
+                (UnOp::Not, Type::Bool | Type::Any) => Ok(Type::Bool),
+                _ => Err(Error::ty(span, format!("cannot apply '{}' to {t}", op.symbol()))),
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let lt = check_expr(lhs, tenv)?;
+            let rt = check_expr(rhs, tenv)?;
+            binary_type(*op, &lt, &rt, span)
+        }
+        ExprKind::Call { callee, args } => {
+            let callee_ty = check_expr(callee, tenv)?;
+            let mut arg_types = Vec::with_capacity(args.len());
+            for a in args {
+                arg_types.push((check_expr(a, tenv)?, a.span));
+            }
+            match callee_ty {
+                Type::Any => Ok(Type::Any),
+                Type::Builtin(name) => builtins::check_call(name, &arg_types, span),
+                Type::Fn { params, ret } => {
+                    if params.len() != arg_types.len() {
+                        return Err(Error::ty(
+                            span,
+                            format!("expected {} arguments, got {}", params.len(), arg_types.len()),
+                        ));
+                    }
+                    for (i, (expected, (actual, arg_span))) in params.iter().zip(&arg_types).enumerate() {
+                        if !expected.is_compatible(actual) {
+                            return Err(Error::ty(
+                                *arg_span,
+                                format!("argument {} expects {expected}, got {actual}", i + 1),
+                            ));
+                        }
+                    }
+                    Ok(*ret)
+                }
+                other => Err(Error::ty(callee.span, format!("cannot call a value of type {other}"))),
+            }
+        }
+    }
+}
+
+/// Result type of `lt op rt` (shared by binary expressions and `op=` assignments).
+pub fn binary_type(op: BinOp, lt: &Type, rt: &Type, span: Span) -> Result<Type, Error> {
+    use Type::*;
+    let err = || Error::ty(span, format!("cannot apply '{}' to {lt} and {rt}", op.symbol()));
+    match op {
+        BinOp::And | BinOp::Or => {
+            if Bool.is_compatible(lt) && Bool.is_compatible(rt) {
+                Ok(Bool)
+            } else {
+                Err(err())
+            }
+        }
+        BinOp::Add => match (lt, rt) {
+            (Int, Int) => Ok(Int),
+            (Float, Float) => Ok(Float),
+            (Str, Str) => Ok(Str),
+            (List(a), List(b)) if a.is_compatible(b) => Ok(List(if **a == Any { b.clone() } else { a.clone() })),
+            (Any, t @ (Int | Float | Str | List(_) | Any)) | (t @ (Int | Float | Str | List(_)), Any) => Ok(t.clone()),
+            _ => Err(err()),
+        },
+        BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => match (lt, rt) {
+            (Int, Int) | (Any, Int) | (Int, Any) => Ok(Int),
+            (Float, Float) | (Any, Float) | (Float, Any) => Ok(Float),
+            (Any, Any) => Ok(Any),
+            _ => Err(err()),
+        },
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => match (lt, rt) {
+            (Int, Int) | (Float, Float) | (Str, Str) => Ok(Bool),
+            (Any, Int | Float | Str | Any) | (Int | Float | Str, Any) => Ok(Bool),
+            _ => Err(err()),
+        },
+        BinOp::Eq | BinOp::Ne => {
+            if lt.is_compatible(rt) {
+                Ok(Bool)
+            } else {
+                Err(err())
+            }
+        }
+    }
+}
