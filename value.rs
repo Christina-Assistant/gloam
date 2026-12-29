@@ -118,7 +118,10 @@ impl Value {
             | (Type::Str, Value::Str(_))
             | (Type::Nil, Value::Nil)
             | (Type::List(_), Value::List(_))
-            | (Type::Map(..), Value::Map(_)) => true,
+            | (Type::Map(..), Value::Map(_))
+            // Struct and enum types exist only in the checker, so this is shallow.
+            | (Type::Named(_), Value::Map(_) | Value::Str(_))
+            | (Type::EnumNs(_), Value::Map(_)) => true,
             (Type::Fn { params, .. }, Value::Func(c)) => c.decl.params.len() == params.len(),
             (Type::Fn { .. } | Type::Builtin(_), Value::Native(_) | Value::Func(_)) => true,
             _ => false,
