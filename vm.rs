@@ -62,7 +62,12 @@ pub fn run_program(stmts: &[Stmt], env: &EnvRef) -> Result<Value, (usize, Error)
             call: None,
         },
     };
-    vm.run().map_err(|err| {
+    vm.run().map_err(|mut err| {
+        // Every frame but the script's is an active call; innermost first.
+        let active = std::iter::once(&vm.frame).chain(vm.frames.iter().rev());
+        for (decl, call_span) in active.filter_map(|f| f.call.as_ref()) {
+            err.push_frame(decl.name.as_deref(), *call_span);
+        }
         // The script frame's ip is just past the failing instruction (or, if the
         // error happened inside a call, past the `Call`).
         let script = vm.frames.first().unwrap_or(&vm.frame);
