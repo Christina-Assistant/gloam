@@ -36,11 +36,21 @@ impl ErrorKind {
     }
 }
 
+/// A Gloam call that was still active when a runtime error was raised.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceFrame {
+    /// Name of the called function; `<anonymous>` for a lambda.
+    pub function: String,
+    pub call_site: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error {
     pub kind: ErrorKind,
     pub msg: String,
     pub span: Span,
+    /// The call stack of a runtime error, innermost call first.
+    pub trace: Vec<TraceFrame>,
 }
 
 impl Error {
@@ -49,7 +59,16 @@ impl Error {
             kind,
             msg: msg.into(),
             span,
+            trace: Vec::new(),
         }
+    }
+
+    /// Record one enclosing call; the backends add them innermost first.
+    pub(crate) fn push_frame(&mut self, function: Option<&str>, call_site: Span) {
+        self.trace.push(TraceFrame {
+            function: function.unwrap_or("<anonymous>").to_string(),
+            call_site,
+        });
     }
 
     pub fn lex(span: Span, msg: impl Into<String>) -> Self {
@@ -77,6 +96,9 @@ impl Error {
     /// 3 | let r = area(3.14);
     ///   |              ^^^^
     /// ```
+    ///
+    /// Runtime errors raised inside functions are followed by one
+    /// `= in 'name', called at file:line:col` line per active call.
     pub fn render(&self, src: &str, file: &str) -> String {
         let mut out = format!("error[{}]: {}\n", self.kind.as_str(), self.msg);
         if self.span.line == 0 {
@@ -101,6 +123,22 @@ impl Error {
                 "{pad} |\n{line_no} | {text}\n{pad} | {}{}\n",
                 " ".repeat(lead),
                 "^".repeat(marked.max(1))
+            ));
+        }
+        // Deep recursion: keep both ends of the stack and count the middle.
+        const EDGE: usize = 5;
+        let total = self.trace.len();
+        for (i, frame) in self.trace.iter().enumerate() {
+            if total > 2 * EDGE && (EDGE..total - EDGE).contains(&i) {
+                if i == EDGE {
+                    let hidden = total - 2 * EDGE;
+                    out.push_str(&format!("{pad} = ... {hidden} more calls ...\n"));
+                }
+                continue;
+            }
+            out.push_str(&format!(
+                "{pad} = in '{}', called at {file}:{}:{}\n",
+                frame.function, frame.call_site.line, frame.call_site.col
             ));
         }
         out
