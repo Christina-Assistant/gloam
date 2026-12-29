@@ -1,7 +1,12 @@
 //! Recursive-descent parser.
 //!
 //! Precedence, loosest first: `||`, `&&`, `== !=`, `< <= > >=`, `+ -`, `* / %`,
-//! unary `- !`, postfix call `f(x)` / index `xs[i]`.
+//! unary `- !`, postfix call `f(x)` / index `xs[i]` / method call `x.f(y)`.
+//!
+//! Sugar, rewritten here so that the checker and both backends never see it:
+//! `x.f(y)` is `f(x, y)`, and `fn(..) => e` is `fn(..) { return e; }`.
+//! `x.name` is `x["name"]`. `struct S` becomes a function `S(fields..)` returning a
+//! map, and `enum E` becomes `let E = {"A": "E.A", ..}`.
 
 use crate::ast::*;
 use crate::error::{Error, Span};
@@ -161,7 +166,8 @@ impl Parser {
                 "bool" => Ok(Type::Bool),
                 "str" => Ok(Type::Str),
                 "any" => Ok(Type::Any),
-                other => Err(Error::parse(t.span, format!("unknown type '{other}'"))),
+                // A struct or enum; the type checker rejects undeclared names.
+                other => Ok(Type::Named(other.to_string())),
             },
             Token::Nil => Ok(Type::Nil),
             Token::LBracket => {
@@ -218,9 +224,125 @@ impl Parser {
             if self.eat(&Token::Semicolon) {
                 continue;
             }
-            stmts.push(self.parse_stmt()?);
+            stmts.push(match self.peek() {
+                Token::Struct => self.parse_struct()?,
+                Token::Enum => self.parse_enum()?,
+                _ => self.parse_stmt()?,
+            });
         }
         Ok(stmts)
+    }
+
+    fn expect_type_name(&mut self) -> Result<String, Error> {
+        let (name, span) = self.expect_ident()?;
+        if matches!(name.as_str(), "int" | "float" | "bool" | "str" | "any") {
+            return Err(Error::parse(span, format!("'{name}' is a built-in type")));
+        }
+        Ok(name)
+    }
+
+    /// `struct Name { field: T, .. }`
+    fn parse_struct(&mut self) -> Result<Stmt, Error> {
+        let start = self.advance().span;
+        let name = self.expect_type_name()?;
+        self.expect(&Token::LBrace)?;
+        let mut params: Vec<Param> = Vec::new();
+        while self.peek() != &Token::RBrace {
+            let (field, span) = self.expect_ident()?;
+            if params.iter().any(|p| p.name == field) {
+                return Err(Error::parse(span, format!("duplicate field '{field}'")));
+            }
+            self.expect(&Token::Colon)?;
+            let ty = Some(self.parse_type()?);
+            params.push(Param { name: field, ty, span });
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RBrace)?;
+        let entries = params
+            .iter()
+            .map(|p| {
+                let key = Expr {
+                    kind: ExprKind::Str(p.name.as_str().into()),
+                    span: p.span,
+                };
+                let value = Expr {
+                    kind: ExprKind::Ident {
+                        name: p.name.clone(),
+                        slot: Cell::new(Slot::UNRESOLVED),
+                    },
+                    span: p.span,
+                };
+                (key, value)
+            })
+            .collect();
+        let map = Expr {
+            kind: ExprKind::Map(entries),
+            span: start,
+        };
+        let decl = FnDecl {
+            name: Some(name.clone()),
+            params,
+            ret_ty: Some(Type::Named(name)),
+            body: vec![Stmt {
+                kind: StmtKind::Return(Some(map)),
+                span: start,
+            }],
+            span: start,
+            slot: Cell::new(0),
+            code: OnceCell::new(),
+            is_ctor: true,
+        };
+        Ok(Stmt {
+            kind: StmtKind::Fn(Rc::new(decl)),
+            span: start,
+        })
+    }
+
+    /// `enum Name { A, B, .. }`
+    fn parse_enum(&mut self) -> Result<Stmt, Error> {
+        let start = self.advance().span;
+        let name = self.expect_type_name()?;
+        self.expect(&Token::LBrace)?;
+        let mut seen: Vec<String> = Vec::new();
+        let mut entries: Vec<(Expr, Expr)> = Vec::new();
+        while self.peek() != &Token::RBrace {
+            let (variant, span) = self.expect_ident()?;
+            if seen.contains(&variant) {
+                return Err(Error::parse(span, format!("duplicate variant '{variant}'")));
+            }
+            let key = Expr {
+                kind: ExprKind::Str(variant.as_str().into()),
+                span,
+            };
+            let value = Expr {
+                kind: ExprKind::Str(format!("{name}.{variant}").into()),
+                span,
+            };
+            entries.push((key, value));
+            seen.push(variant);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RBrace)?;
+        if entries.is_empty() {
+            return Err(Error::parse(start, format!("enum '{name}' needs at least one variant")));
+        }
+        let expr = Expr {
+            kind: ExprKind::Map(entries),
+            span: start,
+        };
+        Ok(Stmt {
+            kind: StmtKind::Let {
+                name: name.clone(),
+                ty: Some(Type::EnumNs(name)),
+                expr,
+                slot: Cell::new(0),
+            },
+            span: start,
+        })
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, Error> {
@@ -261,16 +383,27 @@ impl Parser {
         Ok(params)
     }
 
-    /// Everything after `fn` / `fn name`: parameters, optional `-> T`, body.
-    fn parse_fn_rest(&mut self, name: Option<String>, start: Span) -> Result<Rc<FnDecl>, Error> {
+    /// Everything after `fn` / `fn name`: parameters, optional `-> T`, then a block
+    /// or `=> expr`. The flag is true for the `=>` form.
+    fn parse_fn_rest(&mut self, name: Option<String>, start: Span) -> Result<(Rc<FnDecl>, bool), Error> {
         let params = self.parse_params()?;
         let ret_ty = if self.eat(&Token::Arrow) {
             Some(self.parse_type()?)
         } else {
             None
         };
-        let body = self.parse_block()?;
-        Ok(Rc::new(FnDecl {
+        let arrow = self.eat(&Token::FatArrow);
+        let body = if arrow {
+            let value = self.parse_expr()?;
+            let span = value.span;
+            vec![Stmt {
+                kind: StmtKind::Return(Some(value)),
+                span,
+            }]
+        } else {
+            self.parse_block()?
+        };
+        let decl = FnDecl {
             name,
             params,
             ret_ty,
@@ -278,7 +411,9 @@ impl Parser {
             span: start,
             slot: Cell::new(0),
             code: OnceCell::new(),
-        }))
+            is_ctor: false,
+        };
+        Ok((Rc::new(decl), arrow))
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, Error> {
@@ -303,6 +438,9 @@ impl Parser {
                 }
             }
             Token::If => return self.parse_if(),
+            Token::Struct | Token::Enum => {
+                return Err(Error::parse(start, "struct and enum can only be declared at the top level"))
+            }
             Token::While => {
                 self.advance();
                 let cond = self.parse_expr()?;
@@ -325,7 +463,11 @@ impl Parser {
             Token::Fn if matches!(self.peek_next(), Token::Ident(_)) => {
                 self.advance();
                 let (name, _) = self.expect_ident()?;
-                StmtKind::Fn(self.parse_fn_rest(Some(name), start)?)
+                let (decl, arrow) = self.parse_fn_rest(Some(name), start)?;
+                if arrow {
+                    self.end_stmt()?;
+                }
+                StmtKind::Fn(decl)
             }
             Token::Return => {
                 self.advance();
@@ -526,6 +668,7 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         let mut chain = 0;
         loop {
+            let start = expr.span;
             let kind = if self.eat(&Token::LParen) {
                 let args = self.parse_list_of(&Token::RParen, Self::parse_expr)?;
                 ExprKind::Call {
@@ -539,13 +682,37 @@ impl Parser {
                     target: Box::new(expr),
                     index: Box::new(index),
                 }
+            } else if self.eat(&Token::Dot) {
+                let (name, name_span) = self.expect_ident()?;
+                if self.eat(&Token::LParen) {
+                    // `recv.name(a, b)` is `name(recv, a, b)`.
+                    let rest = self.parse_list_of(&Token::RParen, Self::parse_expr)?;
+                    let callee = Expr {
+                        kind: ExprKind::Ident {
+                            name,
+                            slot: Cell::new(Slot::UNRESOLVED),
+                        },
+                        span: name_span,
+                    };
+                    let mut args = vec![expr];
+                    args.extend(rest);
+                    ExprKind::Call {
+                        callee: Box::new(callee),
+                        args,
+                    }
+                } else {
+                    // `recv.name` is `recv["name"]`.
+                    let index = Expr {
+                        kind: ExprKind::Str(name.into()),
+                        span: name_span,
+                    };
+                    ExprKind::Index {
+                        target: Box::new(expr),
+                        index: Box::new(index),
+                    }
+                }
             } else {
                 break;
-            };
-            let start = match &kind {
-                ExprKind::Call { callee, .. } => callee.span,
-                ExprKind::Index { target, .. } => target.span,
-                _ => unreachable!(),
             };
             expr = Expr {
                 kind,
@@ -585,7 +752,7 @@ impl Parser {
                 p.expect(&Token::Colon)?;
                 Ok((key, p.parse_expr()?))
             })?),
-            Token::Fn => ExprKind::Lambda(self.parse_fn_rest(None, t.span)?),
+            Token::Fn => ExprKind::Lambda(self.parse_fn_rest(None, t.span)?.0),
             other => {
                 return Err(Error::parse(
                     t.span,
