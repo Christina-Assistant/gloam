@@ -32,7 +32,7 @@ pub mod types;
 pub mod value;
 pub mod vm;
 
-pub use error::{Error, ErrorKind, Span};
+pub use error::{Error, ErrorKind, Span, TraceFrame};
 pub use interp::STACK_SIZE;
 pub use value::Value;
 
