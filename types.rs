@@ -5,6 +5,13 @@ use crate::builtins;
 use crate::error::{Error, Span};
 use std::collections::{HashMap, HashSet};
 
+/// A `struct` or `enum` declaration, known only to the checker.
+#[derive(Clone)]
+enum TypeDef {
+    Struct(Vec<(String, Type)>),
+    Enum(Vec<String>),
+}
+
 /// Scope stack of variable types. Cheap enough to clone for REPL rollback.
 #[derive(Clone)]
 pub struct TypeEnv {
@@ -13,6 +20,8 @@ pub struct TypeEnv {
     ret_stack: Vec<Type>,
     /// Number of enclosing loops in the current function (for `break` / `continue`).
     loop_depth: usize,
+    /// Declared structs and enums; they are top-level only, so one flat table.
+    types: HashMap<String, TypeDef>,
 }
 
 impl TypeEnv {
@@ -25,6 +34,7 @@ impl TypeEnv {
             scopes: vec![root],
             ret_stack: Vec::new(),
             loop_depth: 0,
+            types: HashMap::new(),
         }
     }
 
@@ -57,19 +67,81 @@ pub fn check_program(stmts: &[Stmt], tenv: &mut TypeEnv) -> Result<Type, Error> 
 /// The evaluator hoists the same way.
 pub fn hoist(stmts: &[Stmt], tenv: &mut TypeEnv) -> Result<(), Error> {
     let mut seen = HashSet::new();
+    let mut declared = HashSet::new();
     for stmt in stmts {
-        if let StmtKind::Fn(decl) = &stmt.kind {
-            let name = decl.name.clone().unwrap_or_default();
-            if !seen.insert(name.clone()) {
-                return Err(Error::ty(
-                    stmt.span,
-                    format!("function '{name}' is defined twice in the same block"),
-                ));
+        match &stmt.kind {
+            StmtKind::Fn(decl) => {
+                let name = decl.name.clone().unwrap_or_default();
+                if decl.is_ctor {
+                    let fields = decl
+                        .params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.ty.clone().unwrap_or(Type::Any)))
+                        .collect();
+                    declare_type(tenv, &mut declared, stmt.span, &name, TypeDef::Struct(fields))?;
+                }
+                if !seen.insert(name.clone()) {
+                    return Err(Error::ty(
+                        stmt.span,
+                        format!("function '{name}' is defined twice in the same block"),
+                    ));
+                }
+                tenv.define(name, decl.signature());
             }
-            tenv.define(name, decl.signature());
+            StmtKind::Let {
+                ty: Some(Type::EnumNs(name)),
+                expr,
+                ..
+            } => {
+                let ExprKind::Map(entries) = &expr.kind else { continue };
+                let variants = entries
+                    .iter()
+                    .filter_map(|(k, _)| match &k.kind {
+                        ExprKind::Str(s) => Some(s.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                declare_type(tenv, &mut declared, stmt.span, name, TypeDef::Enum(variants))?;
+            }
+            _ => {}
         }
     }
     Ok(())
+}
+
+fn declare_type(
+    tenv: &mut TypeEnv,
+    declared: &mut HashSet<String>,
+    span: Span,
+    name: &str,
+    def: TypeDef,
+) -> Result<(), Error> {
+    if !declared.insert(name.to_string()) {
+        return Err(Error::ty(span, format!("type '{name}' is declared twice")));
+    }
+    tenv.types.insert(name.to_string(), def);
+    Ok(())
+}
+
+/// Every struct or enum named in an annotation must have been declared.
+fn known_type(ty: &Type, tenv: &TypeEnv, span: Span) -> Result<(), Error> {
+    match ty {
+        Type::Named(name) if !tenv.types.contains_key(name) => {
+            Err(Error::ty(span, format!("unknown type '{name}'")))
+        }
+        Type::List(item) => known_type(item, tenv, span),
+        Type::Map(k, v) => {
+            known_type(k, tenv, span)?;
+            known_type(v, tenv, span)
+        }
+        Type::Fn { params, ret } => {
+            for p in params {
+                known_type(p, tenv, span)?;
+            }
+            known_type(ret, tenv, span)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn check_block(stmts: &[Stmt], tenv: &mut TypeEnv) -> Result<Type, Error> {
@@ -102,7 +174,13 @@ fn always_returns(stmts: &[Stmt]) -> bool {
 }
 
 fn check_fn_body(decl: &FnDecl, tenv: &mut TypeEnv) -> Result<(), Error> {
+    for p in &decl.params {
+        if let Some(ty) = &p.ty {
+            known_type(ty, tenv, p.span)?;
+        }
+    }
     let ret = decl.ret_ty.clone().unwrap_or(Type::Any);
+    known_type(&ret, tenv, decl.span)?;
     tenv.push_scope();
     for p in &decl.params {
         tenv.define(p.name.clone(), p.ty.clone().unwrap_or(Type::Any));
@@ -137,7 +215,19 @@ fn expect_bool(what: &str, cond: &Expr, tenv: &mut TypeEnv) -> Result<(), Error>
 
 pub fn check_stmt(stmt: &Stmt, tenv: &mut TypeEnv) -> Result<Type, Error> {
     match &stmt.kind {
+        // `enum`: the generated map is only the run-time representation.
+        StmtKind::Let {
+            name,
+            ty: Some(ns @ Type::EnumNs(_)),
+            ..
+        } => {
+            tenv.define(name.clone(), ns.clone());
+            Ok(Type::Nil)
+        }
         StmtKind::Let { name, ty, expr, .. } => {
+            if let Some(annotated) = ty {
+                known_type(annotated, tenv, expr.span)?;
+            }
             let val_ty = check_expr(expr, tenv)?;
             let final_ty = match ty {
                 Some(expected) if !expected.is_compatible(&val_ty) => {
@@ -161,8 +251,10 @@ pub fn check_stmt(stmt: &Stmt, tenv: &mut TypeEnv) -> Result<Type, Error> {
                     format!("'{name}'"),
                 ),
                 ExprKind::Index { target: base, .. } => {
-                    if check_expr(base, tenv)? == Type::Str {
-                        return Err(Error::ty(target.span, "strings are immutable"));
+                    match check_expr(base, tenv)? {
+                        Type::Str => return Err(Error::ty(target.span, "strings are immutable")),
+                        Type::EnumNs(_) => return Err(Error::ty(target.span, "enum variants cannot be assigned")),
+                        _ => {}
                     }
                     (check_expr(target, tenv)?, "element".to_string())
                 }
@@ -231,7 +323,16 @@ pub fn check_stmt(stmt: &Stmt, tenv: &mut TypeEnv) -> Result<Type, Error> {
         }
         StmtKind::Fn(decl) => {
             tenv.define(decl.name.clone().unwrap_or_default(), decl.signature());
-            check_fn_body(decl, tenv)?;
+            if decl.is_ctor {
+                // The body is generated; only the field types need checking.
+                for p in &decl.params {
+                    if let Some(ty) = &p.ty {
+                        known_type(ty, tenv, p.span)?;
+                    }
+                }
+            } else {
+                check_fn_body(decl, tenv)?;
+            }
             Ok(Type::Nil)
         }
         StmtKind::Return(expr) => {
@@ -313,6 +414,34 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
                 }
             };
             match t {
+                Type::Named(name) => {
+                    let Some(TypeDef::Struct(fields)) = tenv.types.get(&name) else {
+                        return Err(Error::ty(target.span, format!("cannot index into {name}")));
+                    };
+                    let ExprKind::Str(field) = &index.kind else {
+                        let msg = format!("fields of struct '{name}' are written as .name");
+                        return Err(Error::ty(index.span, msg));
+                    };
+                    fields
+                        .iter()
+                        .find(|(n, _)| n.as_str() == &**field)
+                        .map(|(_, ty)| ty.clone())
+                        .ok_or_else(|| Error::ty(index.span, format!("struct '{name}' has no field '{field}'")))
+                }
+                Type::EnumNs(name) => {
+                    let Some(TypeDef::Enum(variants)) = tenv.types.get(&name) else {
+                        return Err(Error::ty(target.span, format!("cannot index into enum {name}")));
+                    };
+                    let ExprKind::Str(variant) = &index.kind else {
+                        let msg = format!("variants of enum '{name}' are written as {name}.Variant");
+                        return Err(Error::ty(index.span, msg));
+                    };
+                    if variants.iter().any(|v| v.as_str() == &**variant) {
+                        Ok(Type::Named(name))
+                    } else {
+                        Err(Error::ty(index.span, format!("enum '{name}' has no variant '{variant}'")))
+                    }
+                }
                 Type::List(elem) => need(&Type::Int).map(|_| *elem),
                 Type::Str => need(&Type::Int).map(|_| Type::Str),
                 Type::Map(k, v) => need(&*k).map(|_| *v),
