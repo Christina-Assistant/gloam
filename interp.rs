@@ -511,7 +511,10 @@ fn call_closure(closure: &Closure, args: Vec<Value>, span: Span) -> Result<Value
 
     let value = match result {
         Ok(v) | Err(Signal::Return(v)) => v,
-        Err(Signal::Err(e)) => return Err(e),
+        Err(Signal::Err(mut e)) => {
+            e.push_frame(decl.name.as_deref(), span);
+            return Err(e);
+        }
         Err(Signal::Break | Signal::Continue) => {
             return Err(rt(span, "'break' or 'continue' outside of a loop"))
         }
