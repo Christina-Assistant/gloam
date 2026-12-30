@@ -16,6 +16,8 @@ pub enum Token {
     /// `200ms`, `1.5s`: the value in milliseconds.
     Duration(u64),
     Str(String),
+    /// `f"..{x}.."`, still with its holes.
+    Interp(String),
     Ident(String),
     // keywords
     Let,
@@ -32,6 +34,8 @@ pub enum Token {
     Enum,
     Match,
     Macro,
+    Try,
+    Catch,
     True,
     False,
     Nil,
@@ -92,6 +96,7 @@ impl fmt::Display for Token {
             Token::Float(x) => return write!(f, "{x}"),
             Token::Duration(ms) => return write!(f, "{ms}ms"),
             Token::Str(s) => return write!(f, "{s:?}"),
+            Token::Interp(s) => return write!(f, "f{s:?}"),
             Token::Ident(s) => return write!(f, "{s}"),
             Token::Let => "let",
             Token::Fn => "fn",
@@ -107,6 +112,8 @@ impl fmt::Display for Token {
             Token::Enum => "enum",
             Token::Match => "match",
             Token::Macro => "macro",
+            Token::Try => "try",
+            Token::Catch => "catch",
             Token::True => "true",
             Token::False => "false",
             Token::Nil => "nil",
@@ -368,6 +375,8 @@ impl Lexer {
             "enum" => Token::Enum,
             "match" => Token::Match,
             "macro" => Token::Macro,
+            "try" => Token::Try,
+            "catch" => Token::Catch,
             "true" => Token::True,
             "false" => Token::False,
             "nil" => Token::Nil,
@@ -483,6 +492,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, Error> {
         };
         let tok = if c.is_ascii_digit() {
             lx.number(line, col)?
+        } else if c == 'f' && lx.peek_at(1) == Some('"') {
+            lx.bump();
+            match lx.string()? {
+                Token::Str(template) => Token::Interp(template),
+                other => other,
+            }
         } else if c.is_alphabetic() || c == '_' {
             lx.ident()
         } else if c == '"' {
