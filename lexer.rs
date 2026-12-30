@@ -13,6 +13,8 @@ pub enum Token {
     /// so that `-9223372036854775808` is representable.
     Int(u64),
     Float(f64),
+    /// `200ms`, `1.5s`: the value in milliseconds.
+    Duration(u64),
     Str(String),
     Ident(String),
     // keywords
@@ -28,6 +30,8 @@ pub enum Token {
     Return,
     Struct,
     Enum,
+    Match,
+    Macro,
     True,
     False,
     Nil,
@@ -86,6 +90,7 @@ impl fmt::Display for Token {
         let s = match self {
             Token::Int(n) => return write!(f, "{n}"),
             Token::Float(x) => return write!(f, "{x}"),
+            Token::Duration(ms) => return write!(f, "{ms}ms"),
             Token::Str(s) => return write!(f, "{s:?}"),
             Token::Ident(s) => return write!(f, "{s}"),
             Token::Let => "let",
@@ -100,6 +105,8 @@ impl fmt::Display for Token {
             Token::Return => "return",
             Token::Struct => "struct",
             Token::Enum => "enum",
+            Token::Match => "match",
+            Token::Macro => "macro",
             Token::True => "true",
             Token::False => "false",
             Token::Nil => "nil",
@@ -287,6 +294,22 @@ impl Lexer {
                 text.push_str(&self.take_digits(10));
             }
         }
+        // `200ms`, `1.5s`, `2min`, `1h` are durations.
+        if let Some((unit, factor)) = self.duration_unit() {
+            for _ in 0..unit.len() {
+                self.bump();
+            }
+            self.reject_glued(&span)?;
+            let ms = if is_float {
+                let ms = text.parse::<f64>().unwrap_or(f64::INFINITY) * factor as f64;
+                (ms < 9.2e18).then(|| ms.round() as u64)
+            } else {
+                text.parse::<u64>().ok().and_then(|n| n.checked_mul(factor))
+            };
+            return ms
+                .map(Token::Duration)
+                .ok_or_else(|| Error::lex(span(&*self), "duration too large"));
+        }
         self.reject_glued(&span)?;
 
         if is_float {
@@ -301,6 +324,15 @@ impl Lexer {
     }
 
     /// `12abc` is an error, not `12` followed by `abc`.
+    /// The unit right after a number, if it is followed by nothing word-like.
+    fn duration_unit(&self) -> Option<(&'static str, u64)> {
+        let units = [("ms", 1), ("min", 60_000), ("s", 1_000), ("h", 3_600_000)];
+        units.into_iter().find(|(unit, _)| {
+            unit.chars().enumerate().all(|(i, c)| self.peek_at(i) == Some(c))
+                && !matches!(self.peek_at(unit.len()), Some(c) if c.is_alphanumeric() || c == '_')
+        })
+    }
+
     fn reject_glued(&mut self, span: &dyn Fn(&Lexer) -> Span) -> Result<(), Error> {
         if matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
             while matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
@@ -334,6 +366,8 @@ impl Lexer {
             "return" => Token::Return,
             "struct" => Token::Struct,
             "enum" => Token::Enum,
+            "match" => Token::Match,
+            "macro" => Token::Macro,
             "true" => Token::True,
             "false" => Token::False,
             "nil" => Token::Nil,
