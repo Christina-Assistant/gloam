@@ -69,6 +69,9 @@ pub enum Op {
     /// `[callee, args...] -> [result]`
     Call(u32),
     Return,
+    /// Until `PopTry`, a runtime error resumes at the target with its message pushed.
+    PushTry(u32),
+    PopTry,
     /// Let the cycle collector run (loop back-edges; calls collect on their own).
     Safepoint,
 }
@@ -151,7 +154,12 @@ impl Compiler {
     fn patch(&mut self, at: usize) {
         let target = self.here();
         match &mut self.chunk.code[at] {
-            Op::Jump(t) | Op::JumpIfFalse(t) | Op::JumpIfTrue(t) | Op::RangeNext(t) | Op::IterNext(t) => *t = target,
+            Op::Jump(t)
+            | Op::JumpIfFalse(t)
+            | Op::JumpIfTrue(t)
+            | Op::RangeNext(t)
+            | Op::IterNext(t)
+            | Op::PushTry(t) => *t = target,
             other => unreachable!("patching a non-jump instruction {other:?}"),
         }
     }
@@ -345,6 +353,22 @@ impl Compiler {
                 } else {
                     lp.continues.push(at);
                 }
+            }
+            StmtKind::Try { body, handler, .. } => {
+                let to_handler = self.emit(Op::PushTry(0), span);
+                self.scoped(body, want, span);
+                self.emit(Op::PopTry, span);
+                let to_end = self.emit(Op::Jump(0), span);
+                self.patch(to_handler);
+                // The message is on the stack and becomes slot 0 of the handler.
+                self.emit(Op::PushScope, span);
+                self.emit(Op::Define(0), span);
+                self.depth += 1;
+                self.block(handler, want);
+                self.depth -= 1;
+                self.emit(Op::PopScope, span);
+                self.patch(to_end);
+                return;
             }
             StmtKind::Expr(expr) => {
                 self.expr(expr);
