@@ -163,8 +163,10 @@ impl Error {
         }
         // Deep recursion: keep both ends of the stack and count the middle.
         const EDGE: usize = 5;
-        let total = self.trace.len();
-        for (i, frame) in self.trace.iter().enumerate() {
+        // Calls made from the built-in prelude have no position to show.
+        let frames: Vec<&TraceFrame> = self.trace.iter().filter(|f| f.call_site.line > 0).collect();
+        let total = frames.len();
+        for (i, frame) in frames.into_iter().enumerate() {
             if total > 2 * EDGE && (EDGE..total - EDGE).contains(&i) {
                 if i == EDGE {
                     let hidden = total - 2 * EDGE;
