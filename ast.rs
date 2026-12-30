@@ -271,6 +271,12 @@ pub enum StmtKind {
     Return(Option<Expr>),
     Break,
     Continue,
+    /// `try { body } catch name { handler }`; `name` is slot 0 of the handler's scope.
+    Try {
+        body: Vec<Stmt>,
+        name: String,
+        handler: Vec<Stmt>,
+    },
     Expr(Expr),
 }
 
@@ -283,9 +289,3 @@ pub enum ForIter {
 }
 
 /// Does this block introduce bindings of its own? Blocks that don't are run in the
-/// enclosing scope, saving an environment allocation per `if` / `while` iteration (P1-3).
-pub fn declares(stmts: &[Stmt]) -> bool {
-    stmts
-        .iter()
-        .any(|s| matches!(s.kind, StmtKind::Let { .. } | StmtKind::Fn(_)))
-}
