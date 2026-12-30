@@ -175,6 +175,14 @@ fn eval_stmt(stmt: &Stmt, env: &EnvRef) -> Flow {
         }
         StmtKind::Break => Err(Signal::Break),
         StmtKind::Continue => Err(Signal::Continue),
+        StmtKind::Try { body, handler, .. } => match eval_scoped(body, env) {
+            Err(Signal::Err(error)) => {
+                let scope = Env::new(Some(Rc::clone(env)));
+                scope.borrow_mut().define(0, Value::Str(error.msg.into()));
+                eval_block(handler, &scope)
+            }
+            other => other,
+        },
         StmtKind::Expr(expr) => Ok(eval_expr(expr, env)?),
     }
 }
