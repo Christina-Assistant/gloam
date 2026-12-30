@@ -26,13 +26,17 @@ pub mod error;
 pub mod gc;
 pub mod interp;
 pub mod lexer;
+pub mod manifest;
+pub mod modules;
 pub mod parser;
+pub mod pattern;
 pub mod resolve;
+pub mod timeline;
 pub mod types;
 pub mod value;
 pub mod vm;
 
-pub use error::{Error, ErrorKind, Span, TraceFrame};
+pub use error::{Error, ErrorKind, Source, Span, TraceFrame};
 pub use interp::STACK_SIZE;
 pub use value::Value;
 
@@ -74,6 +78,9 @@ pub struct Interpreter {
     tenv: TypeEnv,
     resolver: Resolver,
     env: EnvRef,
+    session: parser::Session,
+    /// Imported files, indexed by `Span::file - 1`.
+    sources: Vec<Source>,
 }
 
 impl Default for Interpreter {
@@ -98,11 +105,23 @@ impl Interpreter {
             tenv: TypeEnv::with_builtins(),
             resolver: Resolver::new(),
             env,
+            session: parser::Session::default(),
+            sources: Vec::new(),
         }
     }
 
     pub fn backend(&self) -> Backend {
         self.backend
+    }
+
+    /// The path of the script about to run; relative imports start next to it.
+    pub fn set_path(&mut self, path: &str) {
+        self.session.script = Some(path.into());
+    }
+
+    /// Render an error from [`run`](Self::run), quoting imported files too.
+    pub fn render(&self, error: &Error, src: &str, file: &str) -> String {
+        error.render_with(src, file, &self.sources)
     }
 
     /// Type-check and run `src`; returns the value of the last statement.
@@ -112,10 +131,12 @@ impl Interpreter {
     /// rebuilt from exactly those statements (P0-5): a `let` that never ran does not
     /// leave behind a variable the checker believes exists.
     pub fn run(&mut self, src: &str) -> Result<Value, Error> {
-        let stmts = parse(src)?;
+        let mut session = self.session.clone();
+        let stmts = parser::parse_with(lexer::tokenize(src)?, &mut session, &mut self.sources)?;
         let mut checked = self.tenv.clone();
         types::check_program(&stmts, &mut checked)?;
         self.resolver.resolve_program(&stmts)?;
+        self.session = session;
         let result = match self.backend {
             Backend::Vm => vm::run_program(&stmts, &self.env),
             Backend::Tree => interp::exec_program(&stmts, &self.env),
@@ -144,14 +165,15 @@ impl Interpreter {
 
     /// Type-check `src` against the current session without running it or keeping
     /// any of its definitions.
-    pub fn check(&self, src: &str) -> Result<Type, Error> {
-        let stmts = parse(src)?;
+    pub fn check(&mut self, src: &str) -> Result<Type, Error> {
+        let mut session = self.session.clone();
+        let stmts = parser::parse_with(lexer::tokenize(src)?, &mut session, &mut self.sources)?;
         let mut tenv = self.tenv.clone();
         types::check_program(&stmts, &mut tenv)
     }
 
     /// Static type of an expression (the REPL's `:type`).
-    pub fn type_of(&self, src: &str) -> Result<Type, Error> {
+    pub fn type_of(&mut self, src: &str) -> Result<Type, Error> {
         self.check(src)
     }
 
@@ -203,10 +225,12 @@ pub fn run_captured_with(backend: Backend, src: &str, file: &str) -> String {
     let (src, file) = (src.to_string(), file.to_string());
     with_big_stack(move || {
         builtins::start_capture();
-        let result = Interpreter::with_backend(backend).run(&src);
+        let mut gloam = Interpreter::with_backend(backend);
+        gloam.set_path(&file);
+        let result = gloam.run(&src);
         let mut out = builtins::take_capture();
         if let Err(e) = result {
-            out.push_str(&e.render(&src, &file));
+            out.push_str(&gloam.render(&e, &src, &file));
         }
         out
     })
