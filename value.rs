@@ -112,7 +112,7 @@ impl Value {
     pub fn conforms(&self, ty: &Type) -> bool {
         match (ty, self) {
             (Type::Any, _) => true,
-            (Type::Int, Value::Int(_))
+            (Type::Int | Type::Duration, Value::Int(_))
             | (Type::Float, Value::Float(_))
             | (Type::Bool, Value::Bool(_))
             | (Type::Str, Value::Str(_))
