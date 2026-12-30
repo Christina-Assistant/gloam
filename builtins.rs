@@ -22,16 +22,23 @@
 //! `sum`, `avg`, `min` and `max` reject an empty list: its element type is unknown
 //! at run time.
 //!
-//! `@ms`, `@match` and `@timeline` are what `3s`, `match` and `expect timeline`
+//! | `map(xs, f)`, `filter(xs, f)`, `reduce(xs, start, f)` | written in Gloam, see `PRELUDE` |
+//! | `fail(msg)` | raises a runtime error |
+//! | `write_file(path, text)`, `append_file(path, text)` | str, str -> nil |
+//! | `to_json(x)`, `from_json(s)` | any -> str, str -> any |
+//!
+//! `@str` (f-strings), `@ms`, `@match` and `@timeline` are what `3s`, `match` and `expect timeline`
 //! are rewritten to.
 
 use crate::ast::Type;
 use crate::error::{Error, Span};
+use crate::json;
 use crate::pattern;
 use crate::timeline;
 use crate::value::{Key, Native, Value};
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::io::Write;
 
 pub const NATIVES: &[Native] = &[
     Native { name: "print", f: print },
@@ -57,9 +64,26 @@ pub const NATIVES: &[Native] = &[
     Native { name: "sort", f: sort },
     // `@` cannot appear in a Gloam identifier, so user code cannot shadow these.
     Native { name: "@ms", f: as_duration },
+    Native { name: "@str", f: to_str },
+    // Placeholders: the prelude replaces them, since natives cannot call closures.
+    Native { name: "map", f: from_prelude },
+    Native { name: "filter", f: from_prelude },
+    Native { name: "reduce", f: from_prelude },
+    Native { name: "fail", f: fail },
+    Native { name: "write_file", f: write_file },
+    Native { name: "append_file", f: append_file },
+    Native { name: "to_json", f: to_json },
+    Native { name: "from_json", f: from_json },
     Native { name: "@match", f: match_line },
     Native { name: "@timeline", f: expect_timeline },
 ];
+
+/// Built-ins written in Gloam. It is not type checked; `check_call` types its functions.
+pub const PRELUDE: &str = "
+fn map(xs, f) { let out = []; for x in xs { out.push(f(x)); } return out; }
+fn filter(xs, f) { let out = []; for x in xs { if f(x) { out.push(x); } } return out; }
+fn reduce(xs, total, f) { for x in xs { total = f(total, x); } return total; }
+";
 
 thread_local! {
     static CAPTURE: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -395,6 +419,44 @@ fn expect_timeline(args: &[Value]) -> Result<Value, String> {
         .map_err(|problem| format!("timeline: {problem}"))
 }
 
+fn from_prelude(_: &[Value]) -> Result<Value, String> {
+    Err("this function is defined by the prelude".to_string())
+}
+
+fn fail(args: &[Value]) -> Result<Value, String> {
+    arity("fail", args, 1)?;
+    Err(args[0].to_string())
+}
+
+fn write_file(args: &[Value]) -> Result<Value, String> {
+    arity("write_file", args, 2)?;
+    let (path, content) = (text("write_file", &args[0])?, text("write_file", &args[1])?);
+    std::fs::write(path, content).map_err(|e| format!("cannot write {path}: {e}"))?;
+    Ok(Value::Nil)
+}
+
+fn append_file(args: &[Value]) -> Result<Value, String> {
+    arity("append_file", args, 2)?;
+    let (path, content) = (text("append_file", &args[0])?, text("append_file", &args[1])?);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(content.as_bytes()))
+        .map_err(|e| format!("cannot append to {path}: {e}"))?;
+    Ok(Value::Nil)
+}
+
+fn to_json(args: &[Value]) -> Result<Value, String> {
+    arity("to_json", args, 1)?;
+    Ok(Value::str(&json::encode(&args[0])?))
+}
+
+fn from_json(args: &[Value]) -> Result<Value, String> {
+    arity("from_json", args, 1)?;
+    json::decode(text("from_json", &args[0])?)
+}
+
 /// Static typing rule for a call to builtin `name`; `args` are (type, span) pairs.
 pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type, Error> {
     let arity = |n: usize| {
@@ -421,7 +483,71 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
         Type::Str | Type::Any => Ok(()),
         _ => Err(bad(i, "str")),
     };
+    let list_item = || match &args[0].0 {
+        Type::List(t) => Ok((**t).clone()),
+        Type::Any => Ok(Type::Any),
+        _ => Err(bad(0, "a list")),
+    };
+    // The result type of the function at `args[i]`, called with values of `given` types.
+    let callback = |i: usize, given: &[Type]| match &args[i].0 {
+        Type::Any | Type::Builtin(_) => Ok(Type::Any),
+        Type::Fn { params, ret }
+            if params.len() == given.len() && params.iter().zip(given).all(|(p, g)| p.is_compatible(g)) =>
+        {
+            Ok((**ret).clone())
+        }
+        _ => {
+            let types: Vec<String> = given.iter().map(ToString::to_string).collect();
+            Err(bad(i, &format!("a function taking ({})", types.join(", "))))
+        }
+    };
     match name {
+        "map" => {
+            arity(2)?;
+            let item = list_item()?;
+            Ok(Type::List(Box::new(callback(1, &[item])?)))
+        }
+        "filter" => {
+            arity(2)?;
+            let item = list_item()?;
+            let keep = callback(1, std::slice::from_ref(&item))?;
+            if !Type::Bool.is_compatible(&keep) {
+                return Err(bad(1, "a function returning bool"));
+            }
+            Ok(Type::List(Box::new(item)))
+        }
+        "reduce" => {
+            arity(3)?;
+            let item = list_item()?;
+            let start = args[1].0.clone();
+            let next = callback(2, &[start.clone(), item])?;
+            if !start.is_compatible(&next) {
+                return Err(bad(2, &format!("a function returning {start}")));
+            }
+            Ok(if start == Type::Any { next } else { start })
+        }
+        // `any`, so that a function may end in `fail(..)` whatever it returns.
+        "fail" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Any)
+        }
+        "write_file" | "append_file" => {
+            arity(2)?;
+            string(0)?;
+            string(1)?;
+            Ok(Type::Nil)
+        }
+        "to_json" => {
+            arity(1)?;
+            Ok(Type::Str)
+        }
+        "from_json" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Any)
+        }
+        "@str" => Ok(Type::Str),
         "print" => Ok(Type::Nil),
         "args" => {
             arity(0)?;
