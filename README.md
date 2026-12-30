@@ -48,6 +48,8 @@ gloam check hello.glm      # 只做类型检查
 | `gloam repl` | 交互模式 |
 | `gloam` | 先运行内置演示，再进入 REPL |
 | `gloam fetch` | 下载 `gloam.toml` 里声明的 Git 包 |
+| `gloam skills list` | 列出 `.gloam/skills/` 里已保存的 AI 技能 |
+| `gloam skills show <name>` / `verify <name>` / `remove <name>` | 查看元数据 / 校验源码哈希 / 删除技能 |
 | `gloam --version` / `gloam --help` | 版本号 / 用法 |
 
 - `--vm` / `--tree` 用来切换后端，必须写在脚本路径**之前**（默认 `--vm`）。
@@ -238,6 +240,24 @@ gloam fetch      # 用系统 git 下载 Git 包到 .gloam/packages/，并写 glo
 - `error[type]`：执行前类型检查就发现了问题，脚本一行都不会运行
 - `error[runtime]`：运行到一半出错，报错会附带调用链，从内到外
 - 常见错误：`index 0 out of bounds for length 0`（没传参就用 `args()[0]`）、`key ... not found`（先 `contains` 再取）、`cannot apply '+' to duration and int`（写成 `t + 5ms`）
+
+## AI 与成长层（gloam-ai）
+
+仓库是一个 Cargo workspace：
+
+- 根包 `gloam-lang`：语言实现与 `gloam` 命令
+- `gloam-ai/`：AI 成长层（零依赖，不增加运行时体积），规划见 [TODO.md](TODO.md)
+
+现有能力：
+
+- **技能库**（`.gloam/skills/`）：每个 AI 生成的函数保存为 `<name>.glm` + `<name>.json`（签名、能力清单 `pure`/`net`/`ai`、状态 `draft`/`verified`/`reviewed`、来源信息）
+- **溯源**：记录生成模型、prompt 版本、生成时间、源码指纹（FNV-1a），`gloam skills verify` 可检测源码是否被改动
+- **录制/回放缓存**（`.gloam/ai-cache/`）：key 由模型、prompt 版本、prompt 和输入组成，用于可复现的离线回放
+- **AI 蒸馏规则**：`ai.*` 的重复调用只有在留出集 ≥ 20 且通过率 ≥ 95% 时才允许升级为确定性实现
+- **成长指标**（`.gloam/growth.json`）：任务数、技能命中率、AI 调用比、一次通过率、缓存命中率等
+- **Provider 桥**：`VesperProvider` 走 OpenAI 兼容的 `/chat/completions`，默认本地 Vesper `http://127.0.0.1:8000/v1`（内置传输仅支持 `http://`，HTTPS 端点请经本地代理）
+
+> 设计红线：未验证不入库、AI 永远是可选效果、一切可回滚、不运行时自改语法/语义。成长发生在技能库和模型上，约束来自编译器和测试。
 
 ## 限制
 

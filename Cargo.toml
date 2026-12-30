@@ -9,3 +9,9 @@ license = "MIT OR Apache-2.0"
 [[bin]]
 name = "gloam"
 path = "src/main.rs"
+
+[dependencies]
+gloam-ai = { path = "gloam-ai" }
+
+[workspace]
+members = ["gloam-ai"]

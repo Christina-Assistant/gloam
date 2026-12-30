@@ -17,6 +17,10 @@ usage:
   gloam check <file>    type-check a script without running it
   gloam repl            start the REPL
   gloam fetch           download the git packages listed in gloam.toml
+  gloam skills list     list saved AI skills under .gloam/skills
+  gloam skills show <name>
+  gloam skills verify <name>
+  gloam skills remove <name>
   gloam --version
 
 options (before the script path; everything after the path goes to the script):
@@ -69,6 +73,7 @@ fn cli(args: &[String]) -> u8 {
         }
         ["run", file] => run_file(backend, file, false),
         ["check", file] => run_file(backend, file, true),
+        ["skills", rest @ ..] => skills(rest),
         [file] if !file.starts_with('-') => run_file(backend, file, false),
         _ => {
             eprintln!("{USAGE}");
@@ -90,11 +95,84 @@ fn fetch() -> u8 {
     0
 }
 
+/// `gloam skills ...` — manage the verified AI skill library (see `gloam-ai`).
+fn skills(args: &[&str]) -> u8 {
+    use gloam_ai::skill::SkillStore;
+
+    const USAGE: &str = "\
+usage:
+  gloam skills list
+  gloam skills show <name>
+  gloam skills verify <name>
+  gloam skills remove <name>";
+
+    let store = SkillStore::in_project(std::path::Path::new("."));
+    let result: Result<(), String> = match args {
+        [] => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+        ["list"] => store.list().map(|skills| {
+            if skills.is_empty() {
+                println!("no skills saved in {}", store.root().display());
+            }
+            for skill in skills {
+                println!("{}\t{}\t{}", skill.name, skill.status.as_str(), skill.description);
+            }
+        }),
+        ["show", name] => store.load(name).map(|skill| {
+            println!("{}", skill.name);
+            println!("  signature:    {}", skill.signature);
+            println!("  status:       {}", skill.status.as_str());
+            println!(
+                "  capabilities: {}",
+                if skill.capabilities.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    skill.capabilities.join(", ")
+                }
+            );
+            println!("  description:  {}", skill.description);
+            println!(
+                "  provenance:   {} / {} / {} ({})",
+                skill.provenance.origin.as_str(),
+                skill.provenance.model,
+                skill.provenance.prompt_version,
+                skill.provenance.source_hash
+            );
+            println!("  source:       {}", store.root().join(format!("{}.glm", skill.name)).display());
+        }),
+        ["verify", name] => store.verify(name).and_then(|ok| {
+            if ok {
+                println!("{name}: ok");
+                Ok(())
+            } else {
+                Err("source does not match the saved hash".to_owned())
+            }
+        }),
+        ["remove", name] => store.remove(name).map(|()| println!("removed {name}")),
+        _ => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    };
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("error: {message}");
+            1
+        }
+    }
+}
+
 /// Do these words already name the script to run?
 fn has_script(words: &[&str]) -> bool {
     match words {
         ["run" | "check", _] => true,
-        [word] => !matches!(*word, "run" | "check" | "repl" | "fetch" | "help" | "version") && !word.starts_with('-'),
+        [word] => {
+            !matches!(*word, "run" | "check" | "repl" | "fetch" | "skills" | "help" | "version")
+                && !word.starts_with('-')
+        }
         _ => false,
     }
 }

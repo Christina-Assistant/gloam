@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "gloam-ai"
+version = "0.1.0"
+
+[[package]]
 name = "gloam-lang"
 version = "0.1.0"
+dependencies = [
+ "gloam-ai",
+]
