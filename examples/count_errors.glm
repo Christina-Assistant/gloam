@@ -1,0 +1,13 @@
+// 按模块统计错误行（MANUAL.md 4. 常见任务）
+let count: {str: int} = {};
+
+for line in read_lines(args()[0]) {
+    match line {
+        "{_}ERROR {module: word}: {_}" => {
+            if !count.contains(module) { count[module] = 0; }
+            count[module] += 1;
+        }
+        _ => {}
+    }
+}
+for module in count { print(module, count[module]); }

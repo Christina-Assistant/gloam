@@ -1,0 +1,6 @@
+[    0.000000] boot audio ready in 900ms
+[    0.100000] boot camera ready in 1200ms
+[    0.200000] ERROR audio: alsa device busy
+[    0.300000] boot display ready in 200ms
+[    0.400000] ERROR camera: sensor timeout
+[    0.500000] boot input ready in 100ms

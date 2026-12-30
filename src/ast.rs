@@ -289,3 +289,11 @@ pub enum ForIter {
 }
 
 /// Does this block introduce bindings of its own? Blocks that don't are run in the
+/// enclosing scope (saves an environment allocation per `if` / loop iteration).
+/// `let` and named `fn` statements declare in the block's own scope; nested blocks
+/// (`if`, `while`, `for`, `try`) scope their own bindings.
+pub fn declares(stmts: &[Stmt]) -> bool {
+    stmts
+        .iter()
+        .any(|stmt| matches!(stmt.kind, StmtKind::Let { .. } | StmtKind::Fn(_)))
+}

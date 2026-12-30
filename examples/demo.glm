@@ -1,0 +1,45 @@
+// examples/demo.glm — run by `gloam` before the REPL starts.
+// Shows gradual typing, lists/maps, durations, pattern matching and f-strings.
+
+// Untyped and typed bindings; annotations are checked before anything runs.
+let name: str = "Gloam";
+let year = 2026;
+print(f"hello from {name} {year}");
+
+// Typed and untyped functions.
+fn double(x: int) -> int => x * 2;
+print("double(21) =", double(21));
+
+fn add(a, b) => a + b;
+print("add(2, 3) =", add(2, 3));
+
+// Lists and map iteration.
+let nums: [int] = [1, 2, 3, 4, 5];
+let total = 0;
+for n in nums { total += n; }
+print("sum =", total, "max =", max(nums), "avg =", avg(nums));
+
+let counts: {str: int} = {"rust": 2, "gloam": 1};
+for key in counts { print(key, "->", counts[key]); }
+
+// Durations are their own type; numbers need a unit to be compared with them.
+let limits = {"camera": 500ms, "audio": 2s};
+let audio = 1500ms;
+if audio > limits["camera"] {
+    print("audio", audio, "over camera limit", limits["camera"]);
+}
+
+// Pattern matching on a log line: `{name: word}` and `{t: duration}` bind captures.
+let line = "boot camera ready in 750ms";
+match line {
+    "{_}{name: word} ready in {t: duration}" => {
+        print("module", name, "ready in", t);
+    }
+    _ => { print("no match"); }
+}
+
+// Closures with map / filter / reduce.
+let squares = map(nums, fn(x) => x * x);
+let evens = filter(nums, fn(x) => x % 2 == 0);
+let product = reduce(nums, 1, fn(acc, x) => acc * x);
+print("squares =", squares, "evens =", evens, "product =", product);

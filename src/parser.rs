@@ -411,7 +411,7 @@ impl Parser {
         let start = self.advance().span;
         let subject = self.parse_expr()?;
         self.expect(&Token::LBrace)?;
-        let mut arms = Vec::new();
+        let mut arms: Vec<(String, Span, Vec<Stmt>)> = Vec::new();
         let mut fallback = Vec::new();
         while self.peek() != &Token::RBrace {
             let t = self.advance();

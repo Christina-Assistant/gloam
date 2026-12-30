@@ -1,0 +1,16 @@
+// 找出启动超时的模块（MANUAL.md 4. 常见任务）
+let limits = {"camera": 500ms, "audio": 2s};
+let slow = 0;
+
+for line in read_lines(args()[0]) {
+    match line {
+        "{_}{name: word} ready in {t: duration}" => {
+            if limits.contains(name) && t > limits[name] {
+                print("超时:", name, t);
+                slow += 1;
+            }
+        }
+        _ => {}
+    }
+}
+print("超时项:", slow);
