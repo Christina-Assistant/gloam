@@ -10,7 +10,7 @@
 //! `match` is a chain of `let` and `if` around `@match`.
 //!
 //! `import` parses the named file in place, so later stages see one program.
-//! `expect timeline` is a call to `@timeline`.
+//! `expect timeline` is a call to `@timeline`, and `f"a {x}"` is `"a " + @str(x)`.
 //!
 //! Macros are expanded here too: the arguments' tokens are spliced into the body's
 //! tokens, which are then parsed in place of the call.
@@ -478,6 +478,84 @@ impl Parser {
         })
     }
 
+    fn interpolate(&mut self, template: &str, span: Span) -> Result<Expr, Error> {
+        // Starting from "" makes the result a str even for a lone hole.
+        let mut parts = vec![str_expr("", span)];
+        let mut text = String::new();
+        let mut chars = template.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '{' | '}' if chars.peek() == Some(&c) => {
+                    chars.next();
+                    text.push(c);
+                }
+                '{' => {
+                    let mut code = String::new();
+                    let mut open = 1usize;
+                    for c in chars.by_ref() {
+                        match c {
+                            '{' => open += 1,
+                            '}' => open -= 1,
+                            _ => {}
+                        }
+                        if open == 0 {
+                            break;
+                        }
+                        code.push(c);
+                    }
+                    if open != 0 {
+                        return Err(Error::parse(span, "unclosed '{' in f-string"));
+                    }
+                    if !text.is_empty() {
+                        parts.push(str_expr(&std::mem::take(&mut text), span));
+                    }
+                    let value = self.parse_fragment(&code, span)?;
+                    parts.push(Expr {
+                        kind: builtin_call("@str", vec![value], span),
+                        span,
+                    });
+                }
+                '}' => {
+                    let msg = "unmatched '}' in f-string (write '}}' for a literal one)";
+                    return Err(Error::parse(span, msg));
+                }
+                c => text.push(c),
+            }
+        }
+        if !text.is_empty() {
+            parts.push(str_expr(&text, span));
+        }
+        if self.depth + parts.len() > MAX_NESTING {
+            return Err(Error::parse(span, "f-string has too many parts"));
+        }
+        let mut parts = parts.into_iter();
+        let first = parts.next().unwrap_or_else(|| str_expr("", span));
+        Ok(parts.fold(first, |lhs, rhs| Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            span,
+        }))
+    }
+
+    /// The expression inside one hole of an f-string.
+    fn parse_fragment(&mut self, code: &str, span: Span) -> Result<Expr, Error> {
+        let mut tokens = lexer::tokenize(code).map_err(|e| Error::parse(span, e.msg))?;
+        for token in &mut tokens {
+            token.span = span;
+        }
+        self.parse_expansion(tokens, span, |inner| {
+            let value = inner.parse_expr()?;
+            if inner.peek() != &Token::Eof {
+                let msg = format!("expected '}}' in f-string, got {}", inner.peek().describe());
+                return Err(Error::parse(span, msg));
+            }
+            Ok(value)
+        })
+    }
+
     /// `expect timeline source { "step" within limit .. }`
     fn parse_timeline(&mut self) -> Result<Stmt, Error> {
         let start = self.advance().span;
@@ -620,7 +698,7 @@ impl Parser {
         };
         let locals: Vec<String> = body
             .windows(2)
-            .filter(|pair| matches!(pair[0].tok, Token::Let | Token::For | Token::Fn))
+            .filter(|pair| matches!(pair[0].tok, Token::Let | Token::For | Token::Fn | Token::Catch))
             .filter_map(|pair| match &pair[1].tok {
                 Token::Ident(local) => Some(local.clone()),
                 _ => None,
@@ -1001,6 +1079,14 @@ impl Parser {
                 self.end_stmt()?;
                 StmtKind::Break
             }
+            Token::Try => {
+                self.advance();
+                let body = self.parse_block()?;
+                self.expect(&Token::Catch)?;
+                let (name, _) = self.expect_ident()?;
+                let handler = self.parse_block()?;
+                StmtKind::Try { body, name, handler }
+            }
             Token::Continue => {
                 self.advance();
                 self.end_stmt()?;
@@ -1250,6 +1336,7 @@ impl Parser {
                 Err(_) => return Err(Error::parse(t.span, "integer literal too large")),
             },
             Token::Float(x) => ExprKind::Float(x),
+            Token::Interp(template) => return self.interpolate(&template, t.span),
             Token::Duration(ms) => {
                 let ms = i64::try_from(ms).map_err(|_| Error::parse(t.span, "duration too large"))?;
                 let amount = Expr {
