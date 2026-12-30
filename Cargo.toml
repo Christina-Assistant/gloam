@@ -1,6 +1,6 @@
 [package]
 name = "gloam-lang"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Gloam: a small gradually typed scripting language - between dynamic and static."
 license = "MIT OR Apache-2.0"

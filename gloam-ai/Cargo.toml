@@ -1,6 +1,6 @@
 [package]
 name = "gloam-ai"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "AI growth layer for the Gloam language: verified skill library, provenance, record/replay cache and provider bridge"
 license = "MIT OR Apache-2.0"
