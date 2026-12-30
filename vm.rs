@@ -34,7 +34,17 @@ struct Frame {
     call: Option<(Rc<FnDecl>, Span)>,
 }
 
+/// Where to resume if an error is raised inside a `try` block.
+struct Handler {
+    /// Suspended frames at the `try`, which identifies its frame.
+    frames: usize,
+    stack: usize,
+    env: EnvRef,
+    target: usize,
+}
+
 struct Vm {
+    handlers: Vec<Handler>,
     stack: Vec<Value>,
     /// Suspended callers; the script frame is at the bottom.
     frames: Vec<Frame>,
@@ -52,6 +62,7 @@ fn rt(span: Span, msg: impl Into<String>) -> Error {
 pub fn run_program(stmts: &[Stmt], env: &EnvRef) -> Result<Value, (usize, Error)> {
     let chunk = Rc::new(compile_program(stmts));
     let mut vm = Vm {
+        handlers: Vec::new(),
         stack: Vec::with_capacity(256),
         frames: Vec::new(),
         frame: Frame {
@@ -87,6 +98,28 @@ impl Vm {
     }
 
     fn run(&mut self) -> Result<Value, Error> {
+        loop {
+            match self.execute() {
+                Ok(value) => return Ok(value),
+                Err(error) => self.unwind(error)?,
+            }
+        }
+    }
+
+    /// Resume at the innermost `catch`; without one the error ends the run.
+    fn unwind(&mut self, error: Error) -> Result<(), Error> {
+        let Some(handler) = self.handlers.pop() else { return Err(error) };
+        while self.frames.len() > handler.frames {
+            self.frame = self.frames.pop().expect("counted by the loop condition");
+        }
+        self.stack.truncate(handler.stack);
+        self.frame.env = handler.env;
+        self.frame.ip = handler.target;
+        self.stack.push(Value::Str(error.msg.into()));
+        Ok(())
+    }
+
+    fn execute(&mut self) -> Result<Value, Error> {
         loop {
             let ip = self.frame.ip;
             let op = self.frame.chunk.code[ip];
@@ -239,7 +272,20 @@ impl Vm {
                     }
                 }
                 Op::Call(argc) => self.call(argc as usize, span)?,
+                Op::PushTry(target) => self.handlers.push(Handler {
+                    frames: self.frames.len(),
+                    stack: self.stack.len(),
+                    env: Rc::clone(&self.frame.env),
+                    target: target as usize,
+                }),
+                Op::PopTry => {
+                    self.handlers.pop();
+                }
                 Op::Return => {
+                    // `return` inside `try` leaves the handler behind; drop it.
+                    while self.handlers.last().is_some_and(|h| h.frames >= self.frames.len()) {
+                        self.handlers.pop();
+                    }
                     let value = self.pop();
                     let Some((decl, call_span)) = self.frame.call.take() else {
                         return Ok(value); // end of the script
