@@ -26,6 +26,8 @@ pub enum Type {
     Builtin(&'static str),
     /// A `struct` or `enum` by name. At run time a struct is a map and a variant a str.
     Named(String),
+    /// Milliseconds: an `int` at run time that the checker keeps apart from numbers.
+    Duration,
     /// The type of an enum's own name, e.g. `Level` in `Level.Info`.
     EnumNs(String),
 }
@@ -71,6 +73,7 @@ impl fmt::Display for Type {
             }
             Type::Builtin(name) => write!(f, "builtin fn {name}"),
             Type::Named(name) => write!(f, "{name}"),
+            Type::Duration => write!(f, "duration"),
             Type::EnumNs(name) => write!(f, "enum {name}"),
         }
     }
