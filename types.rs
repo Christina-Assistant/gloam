@@ -165,10 +165,14 @@ fn always_returns(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
         StmtKind::Return(_) => true,
         StmtKind::If {
+            cond,
             then_branch,
             else_branch,
-            ..
-        } => always_returns(then_branch) && always_returns(else_branch),
+        } => {
+            // `if true` never reaches its `else`; `match` is rewritten to one.
+            always_returns(then_branch)
+                && (matches!(cond.kind, ExprKind::Bool(true)) || always_returns(else_branch))
+        }
         _ => false,
     })
 }
@@ -322,7 +326,6 @@ pub fn check_stmt(stmt: &Stmt, tenv: &mut TypeEnv) -> Result<Type, Error> {
             Ok(Type::Nil)
         }
         StmtKind::Fn(decl) => {
-            tenv.define(decl.name.clone().unwrap_or_default(), decl.signature());
             if decl.is_ctor {
                 // The body is generated; only the field types need checking.
                 for p in &decl.params {
@@ -444,7 +447,7 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
                 }
                 Type::List(elem) => need(&Type::Int).map(|_| *elem),
                 Type::Str => need(&Type::Int).map(|_| Type::Str),
-                Type::Map(k, v) => need(&*k).map(|_| *v),
+                Type::Map(k, v) => need(&k).map(|_| *v),
                 Type::Any => Ok(Type::Any),
                 other => Err(Error::ty(target.span, format!("cannot index into {other}"))),
             }
@@ -456,7 +459,7 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
         ExprKind::Unary { op, rhs } => {
             let t = check_expr(rhs, tenv)?;
             match (op, &t) {
-                (UnOp::Neg, Type::Int | Type::Float | Type::Any) => Ok(t),
+                (UnOp::Neg, Type::Int | Type::Float | Type::Duration | Type::Any) => Ok(t),
                 (UnOp::Not, Type::Bool | Type::Any) => Ok(Type::Bool),
                 _ => Err(Error::ty(span, format!("cannot apply '{}' to {t}", op.symbol()))),
             }
@@ -502,6 +505,19 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
 pub fn binary_type(op: BinOp, lt: &Type, rt: &Type, span: Span) -> Result<Type, Error> {
     use Type::*;
     let err = || Error::ty(span, format!("cannot apply '{}' to {lt} and {rt}", op.symbol()));
+    // Durations add and compare among themselves and scale by plain ints.
+    if *lt == Duration || *rt == Duration {
+        return match (op, lt, rt) {
+            (BinOp::Add | BinOp::Sub | BinOp::Mod, Duration | Any, Duration | Any) => Ok(Duration),
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Duration | Any, Duration | Any) => Ok(Bool),
+            (BinOp::Eq | BinOp::Ne, Duration | Any, Duration | Any) => Ok(Bool),
+            (BinOp::Mul, Duration, Int | Any) | (BinOp::Mul, Int | Any, Duration) => Ok(Duration),
+            (BinOp::Div, Duration, Int) => Ok(Duration),
+            (BinOp::Div, Duration | Any, Duration) => Ok(Int),
+            (BinOp::Div, Duration, Any) => Ok(Any),
+            _ => Err(err()),
+        };
+    }
     match op {
         BinOp::And | BinOp::Or => {
             if Bool.is_compatible(lt) && Bool.is_compatible(rt) {
