@@ -1,6 +1,7 @@
 //! `gloam` command-line interface.
 
 use gloam_lang::lexer::{self, Token};
+use gloam_lang::manifest::Manifest;
 use gloam_lang::{with_big_stack, Backend, Interpreter, Value};
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
@@ -11,13 +12,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "\
 usage:
   gloam                 run the demo, then start the REPL
-  gloam <file>          run a script
-  gloam run <file>      run a script
+  gloam <file> [args]   run a script; it reads them with args()
+  gloam run <file> [args]
   gloam check <file>    type-check a script without running it
   gloam repl            start the REPL
+  gloam fetch           download the git packages listed in gloam.toml
   gloam --version
 
-options (before or after the command):
+options (before the script path; everything after the path goes to the script):
   --vm                  run on the bytecode VM (default)
   --tree                run on the tree-walking interpreter (reference backend)";
 
@@ -37,19 +39,26 @@ fn main() -> ExitCode {
 fn cli(args: &[String]) -> u8 {
     let mut backend = Backend::default();
     let mut rest = Vec::new();
+    let mut script_args = Vec::new();
     for arg in args {
+        if has_script(&rest) {
+            script_args.push(arg.clone());
+            continue;
+        }
         match arg.as_str() {
             "--vm" => backend = Backend::Vm,
             "--tree" => backend = Backend::Tree,
             other => rest.push(other),
         }
     }
+    gloam_lang::builtins::set_args(script_args);
     match rest.as_slice() {
         [] => {
             run_source(backend, DEMO, "examples/demo.glm", false);
             repl(backend)
         }
         ["repl"] => repl(backend),
+        ["fetch"] => fetch(),
         ["-h" | "--help" | "help"] => {
             println!("{USAGE}");
             0
@@ -68,6 +77,28 @@ fn cli(args: &[String]) -> u8 {
     }
 }
 
+fn fetch() -> u8 {
+    let fetched = Manifest::find(std::path::Path::new(".")).and_then(|manifest| manifest.fetch());
+    match fetched {
+        Ok(lines) if lines.is_empty() => println!("no git packages in gloam.toml"),
+        Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    }
+    0
+}
+
+/// Do these words already name the script to run?
+fn has_script(words: &[&str]) -> bool {
+    match words {
+        ["run" | "check", _] => true,
+        [word] => !matches!(*word, "run" | "check" | "repl" | "fetch" | "help" | "version") && !word.starts_with('-'),
+        _ => false,
+    }
+}
+
 fn run_file(backend: Backend, path: &str, check_only: bool) -> u8 {
     match std::fs::read_to_string(path) {
         Ok(src) => run_source(backend, &src, path, check_only),
@@ -80,6 +111,7 @@ fn run_file(backend: Backend, path: &str, check_only: bool) -> u8 {
 
 fn run_source(backend: Backend, src: &str, file: &str, check_only: bool) -> u8 {
     let mut gloam = Interpreter::with_backend(backend);
+    gloam.set_path(file);
     let result = if check_only {
         gloam.check(src).map(|_| println!("{file}: ok"))
     } else {
@@ -88,7 +120,7 @@ fn run_source(backend: Backend, src: &str, file: &str, check_only: bool) -> u8 {
     match result {
         Ok(()) => 0,
         Err(e) => {
-            eprint!("{}", e.render(src, file));
+            eprint!("{}", gloam.render(&e, src, file));
             1
         }
     }
@@ -159,7 +191,7 @@ fn repl(backend: Backend) -> u8 {
         match gloam.run(&src) {
             Ok(Value::Nil) => {}
             Ok(value) => println!("{value:?}"),
-            Err(e) => eprint!("{}", e.render(&src, "<repl>")),
+            Err(e) => eprint!("{}", gloam.render(&e, &src, "<repl>")),
         }
     }
 }
@@ -176,10 +208,25 @@ fn command(cmd: &str, gloam: &mut Interpreter) -> bool {
         }
         "type" | "t" if !arg.trim().is_empty() => match gloam.type_of(arg) {
             Ok(ty) => println!("{ty}"),
-            Err(e) => eprint!("{}", e.render(arg, "<repl>")),
+            Err(e) => eprint!("{}", gloam.render(&e, arg, "<repl>")),
         },
         "type" | "t" => eprintln!("usage: :type <expr>"),
         other => eprintln!("unknown command ':{other}' (try :help)"),
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_script;
+
+    #[test]
+    fn words_after_the_script_path_belong_to_the_script() {
+        assert!(has_script(&["a.glm"]));
+        assert!(has_script(&["run", "a.glm"]));
+        assert!(!has_script(&[]));
+        assert!(!has_script(&["run"]));
+        assert!(!has_script(&["repl"]));
+        assert!(!has_script(&["--help"]));
+    }
 }
