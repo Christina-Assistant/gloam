@@ -173,6 +173,7 @@ fn always_returns(stmts: &[Stmt]) -> bool {
             always_returns(then_branch)
                 && (matches!(cond.kind, ExprKind::Bool(true)) || always_returns(else_branch))
         }
+        StmtKind::Try { body, handler, .. } => always_returns(body) && always_returns(handler),
         _ => false,
     })
 }
@@ -358,6 +359,19 @@ pub fn check_stmt(stmt: &Stmt, tenv: &mut TypeEnv) -> Result<Type, Error> {
                 let word = if matches!(stmt.kind, StmtKind::Break) { "break" } else { "continue" };
                 return Err(Error::ty(stmt.span, format!("'{word}' outside of a loop")));
             }
+            Ok(Type::Nil)
+        }
+        StmtKind::Try { body, name, handler } => {
+            // `break` / `continue` may not leave a `try` block: its handler would stay.
+            let loops = std::mem::replace(&mut tenv.loop_depth, 0);
+            let result = check_scoped(body, tenv);
+            tenv.loop_depth = loops;
+            result?;
+            tenv.push_scope();
+            tenv.define(name.clone(), Type::Str);
+            let result = check_block(handler, tenv);
+            tenv.pop_scope();
+            result?;
             Ok(Type::Nil)
         }
         StmtKind::Expr(expr) => check_expr(expr, tenv),
