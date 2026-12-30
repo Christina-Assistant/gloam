@@ -9,11 +9,13 @@ pub struct Span {
     pub line: u32,
     pub col: u32,
     pub len: u32,
+    /// 0 for the source being run; `n` for the `n`th imported file.
+    pub file: u32,
 }
 
 impl Span {
     pub fn new(line: u32, col: u32, len: u32) -> Self {
-        Self { line, col, len }
+        Self { line, col, len, file: 0 }
     }
 }
 
@@ -34,6 +36,30 @@ impl ErrorKind {
             ErrorKind::Runtime => "runtime",
         }
     }
+}
+
+/// An imported file, kept so that errors can quote it.
+#[derive(Debug, Clone)]
+pub struct Source {
+    pub name: String,
+    pub text: String,
+}
+
+/// Renamed private names and macro locals read like `name@2`; show just `name`.
+fn visible(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let after_name = out.ends_with(|p: char| p.is_alphanumeric() || p == '_');
+        if c == '@' && after_name && chars.peek().is_some_and(char::is_ascii_digit) {
+            while chars.peek().is_some_and(char::is_ascii_digit) {
+                chars.next();
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// A Gloam call that was still active when a runtime error was raised.
@@ -100,10 +126,20 @@ impl Error {
     /// Runtime errors raised inside functions are followed by one
     /// `= in 'name', called at file:line:col` line per active call.
     pub fn render(&self, src: &str, file: &str) -> String {
-        let mut out = format!("error[{}]: {}\n", self.kind.as_str(), self.msg);
+        self.render_with(src, file, &[])
+    }
+
+    /// Like [`render`](Self::render), quoting imported files from `sources`.
+    pub fn render_with(&self, src: &str, file: &str, sources: &[Source]) -> String {
+        let locate = |span: Span| match (span.file as usize).checked_sub(1).and_then(|i| sources.get(i)) {
+            Some(source) => (source.text.as_str(), source.name.as_str()),
+            None => (src, file),
+        };
+        let mut out = format!("error[{}]: {}\n", self.kind.as_str(), visible(&self.msg));
         if self.span.line == 0 {
             return out;
         }
+        let (src, file) = locate(self.span);
         let line_no = self.span.line.to_string();
         let pad = " ".repeat(line_no.len());
         out.push_str(&format!(
@@ -137,8 +173,11 @@ impl Error {
                 continue;
             }
             out.push_str(&format!(
-                "{pad} = in '{}', called at {file}:{}:{}\n",
-                frame.function, frame.call_site.line, frame.call_site.col
+                "{pad} = in '{}', called at {}:{}:{}\n",
+                visible(&frame.function),
+                locate(frame.call_site).1,
+                frame.call_site.line,
+                frame.call_site.col
             ));
         }
         out
