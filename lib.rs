@@ -25,6 +25,7 @@ pub mod compile;
 pub mod error;
 pub mod gc;
 pub mod interp;
+pub mod json;
 pub mod lexer;
 pub mod manifest;
 pub mod modules;
@@ -100,10 +101,12 @@ impl Interpreter {
         for (i, native) in builtins::NATIVES.iter().enumerate() {
             env.borrow_mut().define(i as u32, Value::Native(*native));
         }
+        let mut resolver = Resolver::new();
+        load_prelude(backend, &mut resolver, &env);
         Self {
             backend,
             tenv: TypeEnv::with_builtins(),
-            resolver: Resolver::new(),
+            resolver,
             env,
             session: parser::Session::default(),
             sources: Vec::new(),
@@ -181,6 +184,22 @@ impl Interpreter {
     pub fn reset(&mut self) {
         *self = Self::with_backend(self.backend);
     }
+}
+
+/// Define the built-ins that are written in Gloam. Their spans are blank, so no error
+/// message points into source the user cannot see.
+fn load_prelude(backend: Backend, resolver: &mut Resolver, env: &EnvRef) {
+    let mut tokens = lexer::tokenize(builtins::PRELUDE).expect("the prelude lexes");
+    for token in &mut tokens {
+        token.span = Span::default();
+    }
+    let stmts = parser::parse(tokens).expect("the prelude parses");
+    resolver.resolve_program(&stmts).expect("the prelude resolves");
+    let result = match backend {
+        Backend::Vm => vm::run_program(&stmts, env),
+        Backend::Tree => interp::exec_program(&stmts, env),
+    };
+    assert!(result.is_ok(), "the prelude only defines functions");
 }
 
 /// Run `f` on a fresh thread with a [`STACK_SIZE`] stack and wait for it.
