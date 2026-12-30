@@ -52,11 +52,13 @@ struct Heap {
 }
 
 thread_local! {
-    static HEAP: RefCell<Heap> = RefCell::new(Heap {
-        handles: Vec::new(),
-        allocated: 0,
-        threshold: MIN_THRESHOLD,
-    });
+    static HEAP: RefCell<Heap> = const {
+        RefCell::new(Heap {
+            handles: Vec::new(),
+            allocated: 0,
+            threshold: MIN_THRESHOLD,
+        })
+    };
 }
 
 fn register(handle: Handle) {
