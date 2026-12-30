@@ -171,6 +171,13 @@ impl Pass {
                 })
             }
             StmtKind::Fn(decl) => self.function(decl),
+            StmtKind::Try { body, name, handler } => {
+                self.scoped(body)?;
+                self.with_scope(|p| {
+                    p.current().declare(name);
+                    p.block(handler)
+                })
+            }
             StmtKind::Return(Some(expr)) | StmtKind::Expr(expr) => self.expr(expr),
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => Ok(()),
         }
