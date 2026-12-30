@@ -10,11 +10,28 @@
 //! | `pop(xs)` | [T] -> T |
 //! | `keys(m)` | {K: V} -> [K] |
 //! | `contains(c, x)` | [T], T / {K: V}, K / str, str -> bool |
+//! | `read_lines(path)` | str -> [str] |
+//! | `args()` | -> [str], what follows the script path on the command line |
+//! | `split(s, sep)` | str, str -> [str] |
+//! | `trim(s)`, `replace(s, from, to)` | str... -> str |
+//! | `starts_with(s, prefix)` | str, str -> bool |
+//! | `sum(xs)`, `avg(xs)` | [T] -> T for int / float / duration; int averages truncate |
+//! | `min(xs)`, `max(xs)` | [T] -> T for int / float / duration / str |
+//! | `sort(xs)` | [T] -> [T], a sorted copy |
+//!
+//! `sum`, `avg`, `min` and `max` reject an empty list: its element type is unknown
+//! at run time.
+//!
+//! `@ms`, `@match` and `@timeline` are what `3s`, `match` and `expect timeline`
+//! are rewritten to.
 
 use crate::ast::Type;
 use crate::error::{Error, Span};
+use crate::pattern;
+use crate::timeline;
 use crate::value::{Key, Native, Value};
 use std::cell::RefCell;
+use std::cmp::Ordering;
 
 pub const NATIVES: &[Native] = &[
     Native { name: "print", f: print },
@@ -27,10 +44,31 @@ pub const NATIVES: &[Native] = &[
     Native { name: "pop", f: pop },
     Native { name: "keys", f: keys },
     Native { name: "contains", f: contains },
+    Native { name: "read_lines", f: read_lines },
+    Native { name: "args", f: script_args },
+    Native { name: "split", f: split },
+    Native { name: "trim", f: trim },
+    Native { name: "starts_with", f: starts_with },
+    Native { name: "replace", f: replace },
+    Native { name: "sum", f: sum },
+    Native { name: "avg", f: avg },
+    Native { name: "min", f: min },
+    Native { name: "max", f: max },
+    Native { name: "sort", f: sort },
+    // `@` cannot appear in a Gloam identifier, so user code cannot shadow these.
+    Native { name: "@ms", f: as_duration },
+    Native { name: "@match", f: match_line },
+    Native { name: "@timeline", f: expect_timeline },
 ];
 
 thread_local! {
     static CAPTURE: RefCell<Option<String>> = const { RefCell::new(None) };
+    static ARGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What `args()` returns to scripts run on the current thread.
+pub fn set_args(args: Vec<String>) {
+    ARGS.with(|a| *a.borrow_mut() = args);
 }
 
 /// Send `print` output to a buffer instead of stdout (tests, embedding).
@@ -116,7 +154,7 @@ fn to_int(args: &[Value]) -> Result<Value, String> {
         Value::Int(n) => Ok(Value::Int(*n)),
         // Truncates toward zero; NaN, infinities and out-of-range values are errors
         // instead of being silently saturated.
-        Value::Float(x) if x.is_finite() && *x >= -9.223_372_036_854_775_808e18 && *x < 9.223_372_036_854_775_808e18 => {
+        Value::Float(x) if x.is_finite() && *x >= i64::MIN as f64 && *x < -(i64::MIN as f64) => {
             Ok(Value::Int(*x as i64))
         }
         Value::Float(x) => Err(format!("cannot convert {x} to int")),
@@ -159,7 +197,7 @@ fn keys(args: &[Value]) -> Result<Value, String> {
 fn contains(args: &[Value]) -> Result<Value, String> {
     arity("contains", args, 2)?;
     let found = match (&args[0], &args[1]) {
-        (Value::List(l), x) => l.borrow().iter().any(|v| v == x),
+        (Value::List(l), x) => l.borrow().contains(x),
         (Value::Map(m), k) => match Key::from_value(k) {
             Ok(key) => m.borrow().contains_key(&key),
             Err(_) => false,
@@ -169,6 +207,192 @@ fn contains(args: &[Value]) -> Result<Value, String> {
         (other, _) => return Err(wrong("contains", "list, map or str", other)),
     };
     Ok(Value::Bool(found))
+}
+
+fn read_lines(args: &[Value]) -> Result<Value, String> {
+    arity("read_lines", args, 1)?;
+    match &args[0] {
+        Value::Str(path) => {
+            // Logs often contain stray bytes, so invalid UTF-8 is replaced, not rejected.
+            let bytes = std::fs::read(&**path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            let text = String::from_utf8_lossy(&bytes);
+            Ok(Value::new_list(text.lines().map(Value::str).collect()))
+        }
+        other => Err(wrong("read_lines", "a str path", other)),
+    }
+}
+
+fn as_duration(args: &[Value]) -> Result<Value, String> {
+    arity("@ms", args, 1)?;
+    Ok(args[0].clone())
+}
+
+/// The captures of `line` against `pattern` as a map, or nil if it does not match.
+fn match_line(args: &[Value]) -> Result<Value, String> {
+    arity("match", args, 2)?;
+    match (&args[0], &args[1]) {
+        (Value::Str(line), Value::Str(text)) => {
+            let pieces = pattern::parse(text)?;
+            Ok(match pattern::matches(&pieces, line) {
+                Some(found) => Value::new_map(
+                    found
+                        .into_iter()
+                        .map(|(name, value)| (Key::Str(name.into()), value))
+                        .collect(),
+                ),
+                None => Value::Nil,
+            })
+        }
+        (other, _) => Err(wrong("match", "a str", other)),
+    }
+}
+
+fn script_args(args: &[Value]) -> Result<Value, String> {
+    arity("args", args, 0)?;
+    let values: Vec<Value> = ARGS.with(|a| a.borrow().iter().map(|s| Value::str(s)).collect());
+    Ok(Value::new_list(values))
+}
+
+fn text<'a>(name: &str, value: &'a Value) -> Result<&'a str, String> {
+    match value {
+        Value::Str(s) => Ok(s),
+        other => Err(wrong(name, "a str", other)),
+    }
+}
+
+fn split(args: &[Value]) -> Result<Value, String> {
+    arity("split", args, 2)?;
+    let (s, sep) = (text("split", &args[0])?, text("split", &args[1])?);
+    if sep.is_empty() {
+        return Err("split() separator must not be empty".to_string());
+    }
+    Ok(Value::new_list(s.split(sep).map(Value::str).collect()))
+}
+
+fn trim(args: &[Value]) -> Result<Value, String> {
+    arity("trim", args, 1)?;
+    Ok(Value::str(text("trim", &args[0])?.trim()))
+}
+
+fn starts_with(args: &[Value]) -> Result<Value, String> {
+    arity("starts_with", args, 2)?;
+    let (s, prefix) = (text("starts_with", &args[0])?, text("starts_with", &args[1])?);
+    Ok(Value::Bool(s.starts_with(prefix)))
+}
+
+fn replace(args: &[Value]) -> Result<Value, String> {
+    arity("replace", args, 3)?;
+    let s = text("replace", &args[0])?;
+    let (from, to) = (text("replace", &args[1])?, text("replace", &args[2])?);
+    Ok(Value::str(&s.replace(from, to)))
+}
+
+/// A copy of the only argument, which must be a list.
+fn list_arg(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::List(l) => Ok(l.borrow().clone()),
+        other => Err(wrong(name, "a list", other)),
+    }
+}
+
+fn order(name: &str, a: &Value, b: &Value) -> Result<Ordering, String> {
+    match (a, b) {
+        (Value::Int(a), Value::Int(b)) => Ok(a.cmp(b)),
+        (Value::Float(a), Value::Float(b)) => Ok(a.total_cmp(b)),
+        (Value::Str(a), Value::Str(b)) => Ok(a.cmp(b)),
+        (a, b) => Err(format!("{name}() cannot compare {} and {}", a.type_name(), b.type_name())),
+    }
+}
+
+/// The first element that no other one beats in the direction of `wanted`.
+fn extreme(name: &str, args: &[Value], wanted: Ordering) -> Result<Value, String> {
+    let mut items = list_arg(name, args)?.into_iter();
+    let mut best = items.next().ok_or_else(|| format!("{name}() of an empty list"))?;
+    order(name, &best, &best)?; // a single element must be comparable too
+    for item in items {
+        if order(name, &item, &best)? == wanted {
+            best = item;
+        }
+    }
+    Ok(best)
+}
+
+fn min(args: &[Value]) -> Result<Value, String> {
+    extreme("min", args, Ordering::Less)
+}
+
+fn max(args: &[Value]) -> Result<Value, String> {
+    extreme("max", args, Ordering::Greater)
+}
+
+fn sort(args: &[Value]) -> Result<Value, String> {
+    let mut items = list_arg("sort", args)?;
+    if let Some(first) = items.first() {
+        for item in &items {
+            order("sort", first, item)?;
+        }
+    }
+    items.sort_by(|a, b| order("sort", a, b).unwrap_or(Ordering::Equal));
+    Ok(Value::new_list(items))
+}
+
+fn total(name: &str, items: &[Value]) -> Result<Value, String> {
+    let mut rest = items.iter();
+    match rest.next() {
+        None => Err(format!("{name}() of an empty list")),
+        Some(Value::Int(first)) => rest
+            .try_fold(*first, |acc, v| match v {
+                Value::Int(n) => acc.checked_add(*n).ok_or_else(|| "integer overflow".to_string()),
+                other => Err(wrong(name, "numbers of one type", other)),
+            })
+            .map(Value::Int),
+        Some(Value::Float(first)) => rest
+            .try_fold(*first, |acc, v| match v {
+                Value::Float(x) => Ok(acc + x),
+                other => Err(wrong(name, "numbers of one type", other)),
+            })
+            .map(Value::Float),
+        Some(other) => Err(wrong(name, "a list of numbers", other)),
+    }
+}
+
+fn sum(args: &[Value]) -> Result<Value, String> {
+    total("sum", &list_arg("sum", args)?)
+}
+
+fn avg(args: &[Value]) -> Result<Value, String> {
+    let items = list_arg("avg", args)?;
+    match total("avg", &items)? {
+        Value::Int(t) => Ok(Value::Int(t / items.len() as i64)),
+        Value::Float(t) => Ok(Value::Float(t / items.len() as f64)),
+        other => Ok(other),
+    }
+}
+
+/// `@timeline(source, step, limit, step, limit, ..)`; a negative limit means none.
+fn expect_timeline(args: &[Value]) -> Result<Value, String> {
+    let lines: Vec<String> = match args.first() {
+        Some(Value::Str(path)) => {
+            let bytes = std::fs::read(&**path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect()
+        }
+        Some(Value::List(items)) => items.borrow().iter().map(|v| v.to_string()).collect(),
+        _ => return Err("a timeline needs a log path or a list of lines".to_string()),
+    };
+    let mut steps = Vec::new();
+    for pair in args[1..].chunks(2) {
+        let (Value::Str(step), Some(Value::Int(limit))) = (&pair[0], pair.get(1)) else {
+            return Err("a timeline step needs a text and a duration".to_string());
+        };
+        steps.push(timeline::Step {
+            text: step.to_string(),
+            within_ms: (*limit >= 0).then_some(*limit),
+        });
+    }
+    timeline::check(&lines, &steps)
+        .map(|()| Value::Nil)
+        .map_err(|problem| format!("timeline: {problem}"))
 }
 
 /// Static typing rule for a call to builtin `name`; `args` are (type, span) pairs.
@@ -193,8 +417,54 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
             format!("argument {} of {name}() expects {want}, got {}", i + 1, args[i].0),
         )
     };
+    let string = |i: usize| match &args[i].0 {
+        Type::Str | Type::Any => Ok(()),
+        _ => Err(bad(i, "str")),
+    };
     match name {
         "print" => Ok(Type::Nil),
+        "args" => {
+            arity(0)?;
+            Ok(Type::List(Box::new(Type::Str)))
+        }
+        "split" => {
+            arity(2)?;
+            string(0)?;
+            string(1)?;
+            Ok(Type::List(Box::new(Type::Str)))
+        }
+        "trim" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Str)
+        }
+        "starts_with" => {
+            arity(2)?;
+            string(0)?;
+            string(1)?;
+            Ok(Type::Bool)
+        }
+        "replace" => {
+            arity(3)?;
+            string(0)?;
+            string(1)?;
+            string(2)?;
+            Ok(Type::Str)
+        }
+        "sum" | "avg" | "min" | "max" | "sort" => {
+            arity(1)?;
+            let item = match &args[0].0 {
+                Type::List(t) => (**t).clone(),
+                Type::Any => Type::Any,
+                _ => return Err(bad(0, "a list")),
+            };
+            let numeric = matches!(item, Type::Int | Type::Float | Type::Duration | Type::Any);
+            let ordered_text = item == Type::Str && matches!(name, "min" | "max" | "sort");
+            if !numeric && !ordered_text {
+                return Err(bad(0, "a list of numbers"));
+            }
+            Ok(if name == "sort" { Type::List(Box::new(item)) } else { item })
+        }
         "len" => {
             arity(1)?;
             match &args[0].0 {
@@ -209,6 +479,7 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
         "to_float" | "to_int" => {
             arity(1)?;
             match &args[0].0 {
+                Type::Duration if name == "to_int" => Ok(Type::Int),
                 Type::Int | Type::Float | Type::Str | Type::Any if name == "to_float" => Ok(Type::Float),
                 Type::Int | Type::Float | Type::Str | Type::Any => Ok(Type::Int),
                 _ => Err(bad(0, "int, float or str")),
@@ -251,6 +522,35 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
                 _ => Err(bad(0, "list, map or str")),
             }
         }
+        "read_lines" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::Str | Type::Any => Ok(Type::List(Box::new(Type::Str))),
+                _ => Err(bad(0, "a str path")),
+            }
+        }
+        "@ms" => Ok(Type::Duration),
+        "@timeline" => {
+            match &args[0].0 {
+                Type::Str | Type::Any => {}
+                Type::List(t) if matches!(**t, Type::Str | Type::Any) => {}
+                other => {
+                    let msg = format!("a timeline reads a path or a list of lines, got {other}");
+                    return Err(Error::ty(args[0].1, msg));
+                }
+            }
+            // Arguments after the source alternate between step text and limit.
+            for (ty, span) in args.iter().skip(2).step_by(2) {
+                if !Type::Duration.is_compatible(ty) {
+                    return Err(Error::ty(*span, format!("within expects a duration, got {ty}")));
+                }
+            }
+            Ok(Type::Nil)
+        }
+        "@match" => match &args[0].0 {
+            Type::Str | Type::Any => Ok(Type::Any),
+            other => Err(Error::ty(args[0].1, format!("match expects a str, got {other}"))),
+        },
         _ => Ok(Type::Any),
     }
 }
