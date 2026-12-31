@@ -158,3 +158,127 @@ print(saved["name"], saved["total_params"], saved["shapes"], saved["path"].ends_
     let text_params = run_cli(&["model", "params", "script_mlp", "--layer", "0", "--limit", "3"]);
     assert!(text_params.contains("layer 0: 2 -> 8") && text_params.contains("more weights hidden"), "{text_params}");
 }
+
+#[test]
+fn saved_models_can_be_loaded_and_called_for_inference_and_fine_tuning() {
+    let dir = temp_dir("load");
+    let mut csv = String::from("a,b,species\n");
+    let centers = [("a", 0.0, 0.0), ("b", 5.0, 0.0), ("c", 0.0, 5.0)];
+    for (label, cx, cy) in centers {
+        for i in 0..10 {
+            let x = cx + (i as f64 - 4.5) * 0.06;
+            let y = cy + ((i * 7) % 10) as f64 * 0.03 - 0.15;
+            csv.push_str(&format!("{x:.4},{y:.4},{label}\n"));
+        }
+    }
+    std::fs::write(dir.join("data.csv"), csv).unwrap();
+
+    let train_script = r#"
+import "std/nn";
+import "std/train";
+let rows = read_csv("data.csv");
+let data = nn.table(rows, ["a", "b"], "species");
+let x = data["x"];
+let y = data["y"];
+nn.seed(7);
+let net = nn.sequential([nn.linear(2, 8), "relu", nn.linear(8, 3)]);
+let params = nn.params(net);
+let opt = nn.adamw(params, 0.02, 0.0001);
+for epoch in 0..30 {
+    let order = nn.randperm(data["samples"], epoch);
+    let start = 0;
+    while start < data["samples"] {
+        let batch = nn.select(x, y, slice(order, start, start + 6));
+        let loss = nn.cross_entropy(nn.forward(net, batch["x"]), batch["y"]);
+        nn.step(opt, nn.grad(loss, params));
+        start += 6;
+    }
+}
+let acc = nn.accuracy(nn.forward(net, x), y);
+nn.save("script_mlp", net, {"features": ["a", "b"], "label": "species", "classes": data["classes"], "accuracy": acc, "samples": data["samples"]});
+print(acc);
+train.fit("fit_mlp", rows, {"label": "species", "features": ["a", "b"], "hidden": [8], "epochs": 30, "lr": 0.05, "seed": 3});
+"#;
+    std::fs::write(dir.join("train.glm"), train_script).unwrap();
+    let run = |script: &str, extra: &[&str]| {
+        let output = Command::new(gloam())
+            .args(extra)
+            .arg(script)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{script}: {stderr}");
+        stdout
+    };
+    let trained = run("train.glm", &[]);
+    let trained_acc: f64 = trained.trim().parse().unwrap();
+    assert!(trained_acc > 0.9, "{trained}");
+
+    // A fresh process loads both saved models and calls them.
+    let predict_script = r#"
+import "std/nn";
+let rows = read_csv("data.csv");
+let data = nn.table(rows, ["a", "b"], "species");
+let x = data["x"];
+let y = data["y"];
+
+let net = nn.load("script_mlp");
+print(net["classes"], len(nn.params(net)));
+let logits = nn.forward(net, x);
+print(nn.shape(logits), nn.accuracy(logits, y) > 0.9);
+let probs = nn.softmax(logits);
+print(nn.shape(probs));
+
+// One more step on the loaded model: parameters still take gradients.
+let params = nn.params(net);
+let opt = nn.sgd(params, 0.01);
+let before = nn.item(nn.cross_entropy(nn.forward(net, x), y));
+nn.step(opt, nn.grad(nn.cross_entropy(nn.forward(net, x), y), params));
+let after = nn.item(nn.cross_entropy(nn.forward(net, x), y));
+print(after <= before);
+
+// A train.fit model loads the same way.
+let fit_net = nn.load("fit_mlp");
+print(nn.shape(nn.forward(fit_net, x)), nn.accuracy(nn.forward(fit_net, x), y) > 0.9);
+// A single sample row for prediction.
+let one = nn.select(x, y, [0]);
+let single = nn.forward(net, one["x"]);
+print(nn.shape(single), nn.shape(nn.softmax(single)));
+"#;
+    std::fs::write(dir.join("predict.glm"), predict_script).unwrap();
+    let vm = run("predict.glm", &[]);
+    let tree = run("predict.glm", &["--tree"]);
+    assert_eq!(vm, tree, "backends must agree on inference");
+    assert_eq!(
+        vm,
+        "[\"a\", \"b\", \"c\"] 4\n[30, 3] true\n[30, 3]\ntrue\n[30, 3] true\n[1, 3] [1, 3]\n"
+    );
+
+    let output = Command::new(gloam())
+        .args(["train.glm"])
+        .current_dir(&dir)
+        .env("GLOAM_TEST", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    // Loading a model that was never trained is a clear error on both backends.
+    std::fs::write(dir.join("missing.glm"), "import \"std/nn\";\nnn.load(\"nope\");\n").unwrap();
+    for extra in [Vec::<&str>::new(), vec!["--tree"]] {
+        let output = Command::new(gloam())
+            .args(&extra)
+            .arg("missing.glm")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("nn.load") &&
+            String::from_utf8_lossy(&output.stderr).contains("not found"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

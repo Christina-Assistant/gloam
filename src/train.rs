@@ -459,14 +459,14 @@ pub(crate) fn builtin_model(args: &[Value]) -> Result<Value, String> {
     summary_value(&model, &store)
 }
 
-/// `__train_params(name, layer)`: layer < 0 means all layers; raw weights and biases.
+/// `__train_weights(name, layer)`: layer < 0 means all layers; raw weights and biases.
 pub(crate) fn builtin_params(args: &[Value]) -> Result<Value, String> {
     if args.len() != 2 {
-        return Err(format!("train.params() expects 2 arguments, got {}", args.len()));
+        return Err(format!("train.weights() expects 2 arguments, got {}", args.len()));
     }
-    let name = text("train.params", &args[0])?;
+    let name = text("train.weights", &args[0])?;
     let Value::Int(layer) = args[1] else {
-        return Err("train.params(): layer must be an int (-1 for all layers)".to_owned());
+        return Err("train.weights(): layer must be an int (-1 for all layers)".to_owned());
     };
     let selected = if layer < 0 { None } else { Some(layer as usize) };
     let store = model_store()?;
@@ -516,8 +516,8 @@ fn run(_train: any, name: str, config: any, command: str, args: [str]) -> any {
 fn fit(_train: any, name: str, rows: [any], config: any) -> any => __train_fit(name, rows, config);
 fn models(_train: any) -> [any] => __train_models();
 fn model(_train: any, name: str) -> any => __train_model(name);
-fn params(_train: any, name: str) -> any => __train_params(name, -1);
-fn layer_params(_train: any, name: str, index: int) -> any => __train_params(name, index);
+fn weights(_train: any, name: str) -> any => __train_weights(name, -1);
+fn layer_weights(_train: any, name: str, index: int) -> any => __train_weights(name, index);
 fn predict(_train: any, name: str, row: any) -> any => __train_predict(name, row);
 let train = {};
 "#;

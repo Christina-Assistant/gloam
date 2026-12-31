@@ -127,7 +127,7 @@ pub const NATIVES: &[Native] = &[
     Native { name: "__train_fit", f: crate::train::builtin_fit },
     Native { name: "__train_models", f: crate::train::builtin_models },
     Native { name: "__train_model", f: crate::train::builtin_model },
-    Native { name: "__train_params", f: crate::train::builtin_params },
+    Native { name: "__train_weights", f: crate::train::builtin_params },
     Native { name: "__train_predict", f: crate::train::builtin_predict },
     Native { name: "__nn_tensor", f: crate::nn::builtin_tensor },
     Native { name: "__nn_zeros", f: crate::nn::builtin_zeros },
@@ -155,6 +155,7 @@ pub const NATIVES: &[Native] = &[
     Native { name: "__nn_select", f: crate::nn::builtin_select },
     Native { name: "__nn_randperm", f: crate::nn::builtin_randperm },
     Native { name: "__nn_save", f: crate::nn::builtin_save },
+    Native { name: "__nn_load", f: crate::nn::builtin_load },
 ];
 
 /// Built-ins written in Gloam. It is not type checked; `check_call` types its functions.
@@ -1725,7 +1726,7 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
             string(0)?;
             Ok(Type::Map(Box::new(Type::Str), Box::new(Type::Any)))
         }
-        "__train_params" => {
+        "__train_weights" => {
             arity(2)?;
             string(0)?;
             match &args[1].0 {

@@ -939,6 +939,44 @@ pub(crate) fn builtin_save(args: &[Value]) -> Result<Value, String> {
     Ok(value)
 }
 
+/// `nn.load(name)` → the saved model as a fresh sequential map. Parameters still
+/// require grad, so a loaded model can both predict and keep training. Works for
+/// models saved by `nn.save` and by `train.fit`.
+pub(crate) fn builtin_load(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.load() expects 1 argument, got {}", args.len()));
+    }
+    let Value::Str(name) = &args[0] else {
+        return Err(format!("nn.load: name must be a str, got {}", args[0].type_name()));
+    };
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot find the current directory: {e}"))?;
+    let store = ModelStore::in_project(&cwd);
+    let saved = store.load(name).map_err(|e| format!("nn.load: {e}"))?;
+    let mut items = Vec::new();
+    for (index, layer) in saved.layers.iter().enumerate() {
+        if index > 0 {
+            // Same normalised shape `nn.sequential` produces for activation layers.
+            items.push(map_of(vec![("kind", Value::str(saved.activation.as_str()))]));
+        }
+        let w = tensor::param(vec![layer.outputs, layer.inputs], layer.weights.clone())?;
+        let b = tensor::param(vec![layer.outputs], layer.bias.clone())?;
+        items.push(map_of(vec![
+            ("kind", Value::str("linear")),
+            ("inputs", Value::Int(layer.inputs as i64)),
+            ("outputs", Value::Int(layer.outputs as i64)),
+            ("w", Value::Tensor(w)),
+            ("b", Value::Tensor(b)),
+        ]));
+    }
+    Ok(map_of(vec![
+        ("kind", Value::str("sequential")),
+        ("layers", Value::new_list(items)),
+        ("features", Value::new_list(saved.features.iter().map(|f| Value::str(f)).collect())),
+        ("classes", Value::new_list(saved.classes.iter().map(|c| Value::str(c)).collect())),
+        ("label", Value::str(&saved.label)),
+    ]))
+}
+
 /// `std/nn` module source. Method syntax `nn.linear(a, b)` is sugar for
 /// `linear(nn, a, b)`, so every function ignores its `_nn` receiver.
 pub const STD_NN: &str = r#"
@@ -968,6 +1006,7 @@ fn table(_nn: any, rows: [any], features: [str], label: str) -> any => __nn_tabl
 fn select(_nn: any, x: Tensor, y: Tensor, indices: [int]) -> any => __nn_select(x, y, indices);
 fn randperm(_nn: any, n: int, seed: int) -> [int] => __nn_randperm(n, seed);
 fn save(_nn: any, name: str, model: any, meta: any) -> any => __nn_save(name, model, meta);
+fn load(_nn: any, name: str) -> any => __nn_load(name);
 let nn = {};
 "#;
 

@@ -244,8 +244,8 @@ print("音频服务启动正常");
 | 文件 | `read_lines(path)`、`write_file(path, text)`、`append_file(path, text)`、`read_text(path)`、`exists(path)`、`mkdir(path)`、`read_csv(path)`（表头为键的 map 列表）、`read_jsonl(path)`、`write_jsonl(path, rows)` |
 | 命令行 / 系统 | `args()`、`env(name)`、`exec(cmd, args)` → `{code, stdout, stderr}`（沙箱下禁用） |
 | 训练编排 | `import "std/train";`：`train.start`、`train.exec`、`train.metric`、`train.finish`、`train.metrics`、`train.runs`、`train.run` |
-| 模型训练 | `import "std/train";`：`train.fit`、`train.predict`、`train.models`、`train.model`、`train.params`、`train.layer_params` |
-| 张量 / 自动求导 | `import "std/nn";`：`nn.tensor`、`nn.zeros`、`nn.matmul`、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`、`nn.cross_entropy`、`nn.linear`、`nn.sequential`、`nn.forward`、`nn.params`、`nn.grad`、`nn.sgd`、`nn.adamw`、`nn.step`、`nn.table`、`nn.select`、`nn.randperm`、`nn.save` |
+| 模型训练 | `import "std/train";`：`train.fit`、`train.predict`、`train.models`、`train.model`、`train.weights`、`train.layer_weights` |
+| 张量 / 自动求导 | `import "std/nn";`：`nn.tensor`、`nn.zeros`、`nn.matmul`、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`、`nn.cross_entropy`、`nn.linear`、`nn.sequential`、`nn.forward`、`nn.params`、`nn.grad`、`nn.sgd`、`nn.adamw`、`nn.step`、`nn.table`、`nn.select`、`nn.randperm`、`nn.save`、`nn.load` |
 | JSON | `to_json(x)`、`from_json(s)` |
 | 错误 | `fail(msg)` |
 
@@ -336,7 +336,7 @@ print(p["label"], p["confidence"]);
 `val_ratio`（0.2，按 seed 确定性切分留出集；0 表示不切分）。特征值必须是数字字符串。
 
 - `train.fit` 返回模型摘要：`shapes`、`total_params`、`classes`、`metrics`（loss / accuracy / val_* / history）、`data_hash`、`config_hash`、`path`
-- `train.models()` / `train.model(name)` 列出 / 读取摘要；`train.params(name)` 与 `train.layer_params(name, i)` 取原始权重和偏置
+- `train.models()` / `train.model(name)` 列出 / 读取摘要；`train.weights(name)` 与 `train.layer_weights(name, i)` 取原始权重和偏置
 - `train.predict(name, row)` → `{label, confidence, probs: {类别: 概率}}`
 - 完整示例见 `examples/train_iris.glm`；查看模型：`gloam model list`、`gloam model show iris_mlp`、`gloam model params iris_mlp --limit 8`
 
@@ -384,7 +384,37 @@ nn.save("iris_mlp_script", net, {"features": features, "label": "species",
 - **优化器**：`nn.sgd(params, lr)`、`nn.adamw(params, lr, weight_decay)`，`nn.step(opt, grads)` 原地更新参数（参数是共享张量，模型里的权重同步变化）
 - **数据**：`nn.table(rows, features, label)` → `{x, y, classes, samples}`（类别按字母序）、`nn.randperm(n, seed)`、`nn.select(x, y, indices)`
 - **保存与查看**：`nn.save(name, model, meta)` 写入 `.gloam/models/<name>.json`，`meta` 需要 `features`、`label`、`classes`，可选 `loss`/`accuracy`/`val_loss`/`val_accuracy`/`samples`/`activation`；之后 `gloam model show <name>`、`gloam model params <name>` 与 `train.fit` 的模型用法相同
+- **加载调用**：`nn.load(name)` 读回 `.gloam/models/<name>.json`（`nn.save` 和 `train.fit` 两种来源都支持），返回带 `features`/`classes`/`label` 的 sequential 模型，参数仍可求导（可继续训练）；配合 `nn.forward` / `nn.softmax` 做推理
 - 完整示例见 `examples/train_mlp.glm`；梯度正确性由 `src/tensor.rs` 的有限差分测试覆盖，VM 与树遍历后端结果一致
+
+### 调用训练好的模型
+
+**方式一：`train.fit` 训练的模型直接整行预测**
+
+```
+import "std/train";
+
+let p = train.predict("iris_mlp", {
+    "sepal_length": "5.0", "sepal_width": "3.4", "petal_length": "1.5", "petal_width": "0.2",
+});
+print(p["label"], p["confidence"], p["probs"]);   // setosa 0.999... {"setosa": ..., ...}
+```
+
+**方式二：任意已保存模型（`nn.save` 或 `train.fit`）用 `nn.load` 加载**
+
+```
+import "std/nn";
+
+let net = nn.load("iris_demo");          // 或 "iris_mlp"
+let x = nn.tensor([[5.0, 3.4, 1.5, 0.2]]);  // 特征顺序 = net["features"]
+let logits = nn.forward(net, x);            // Tensor [1, 3]
+let probs = nn.softmax(logits);             // Tensor [1, 3]，每行和为 1
+print(nn.tolist(probs));
+print(nn.accuracy(nn.forward(net, nn.table(read_csv("iris.csv"), net["features"], "species")["x"]),
+                  nn.table(read_csv("iris.csv"), net["features"], "species")["y"]));
+```
+
+`nn.load` 返回的模型里 `params` 仍参与求导，所以加载后也能用 `nn.adamw` + `nn.step(nn.grad(...))` 继续微调。查看模型文件本身：`gloam model show <name>` / `gloam model params <name>`。
 
 ## AI 与成长层（gloam-ai）
 

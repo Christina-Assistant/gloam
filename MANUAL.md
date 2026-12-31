@@ -250,6 +250,33 @@ nn.save("iris_mlp_script", net, {"features": ["sepal_length", "sepal_width", "pe
 
 `nn.save` 写出的模型同样可以用 `gloam model show` / `gloam model params` 查看。完整示例见 `examples/train_mlp.glm`。
 
+### 调用训练好的模型
+
+`train.fit` 训练的模型可以直接用 `train.predict` 按行预测：
+
+```
+import "std/train";
+
+let p = train.predict("iris_mlp", {
+    "sepal_length": "5.0", "sepal_width": "3.4", "petal_length": "1.5", "petal_width": "0.2",
+});
+print(p["label"], p["confidence"]);
+```
+
+两种方式保存的模型都可以用 `nn.load` 重新加载后调用（在模型所在目录运行脚本）：
+
+```
+import "std/nn";
+
+let net = nn.load("iris_demo");               // 或 "iris_mlp"
+let x = nn.tensor([[5.0, 3.4, 1.5, 0.2]]);    // 特征顺序同 net["features"]
+let logits = nn.forward(net, x);              // Tensor [1, 3]
+let probs = nn.softmax(logits);               // 类别概率
+print(nn.tolist(probs));
+```
+
+`nn.load` 得到的模型参数仍可求导，可以用 `nn.sgd` / `nn.adamw` 继续训练微调。`nn.load` 需要 v0.3.1 及以上的 exe。
+
 ## 9. 安全提示
 
 脚本能读取和**覆盖写入**本机任意文件。运行别人的脚本、引用共享盘或 Git 上的包之前，先看一遍内容。

@@ -23,5 +23,5 @@ let sample = {"sepal_length": "5.0", "sepal_width": "3.4", "petal_length": "1.5"
 let p = train.predict("iris_mlp", sample);
 print("predict:", p["label"], "confidence:", p["confidence"]);
 
-let layer = train.layer_params("iris_mlp", 0)["layers"][0];
+let layer = train.layer_weights("iris_mlp", 0)["layers"][0];
 print("layer 0:", layer["inputs"], "->", layer["outputs"], "weights rows:", len(layer["weights"]));
