@@ -327,9 +327,11 @@ impl Parser {
                 "int" => Ok(Type::Int),
                 "float" => Ok(Type::Float),
                 "duration" => Ok(Type::Duration),
+                "datetime" => Ok(Type::Datetime),
                 "bool" => Ok(Type::Bool),
                 "str" => Ok(Type::Str),
                 "any" => Ok(Type::Any),
+                "Tensor" => Ok(Type::Tensor),
                 // A struct or enum; the type checker rejects undeclared names.
                 other => Ok(Type::Named(other.to_string())),
             },
@@ -611,6 +613,41 @@ impl Parser {
             return Err(Error::parse(t.span, "import expects a file path string"));
         };
         self.end_stmt()?;
+        // Built-in modules such as `std/ai` are parsed from an embedded source.
+        if let Some(source) = crate::ai::std_module(&path)
+            .or_else(|| crate::train::std_module(&path))
+            .or_else(|| crate::nn::std_module(&path))
+        {
+            let key = PathBuf::from(format!("\0{path}"));
+            if self.loading.contains(&key) {
+                return Err(Error::parse(t.span, format!("cyclic import of '{path}'")));
+            }
+            if self.loaded.contains(&key) {
+                return Ok(());
+            }
+            self.sources.push(Source {
+                name: path.clone(),
+                text: source.to_string(),
+            });
+            let id = self.sources.len();
+            let mut tokens = lexer::tokenize(source).map_err(|mut e| {
+                e.span.file = id as u32;
+                e
+            })?;
+            for token in &mut tokens {
+                token.span.file = id as u32;
+            }
+            let outer_tokens = std::mem::replace(&mut self.tokens, tokens);
+            let outer_pos = std::mem::replace(&mut self.pos, 0);
+            self.loading.push(key.clone());
+            let result = self.parse_program();
+            self.loading.pop();
+            self.tokens = outer_tokens;
+            self.pos = outer_pos;
+            stmts.extend(result?);
+            self.loaded.insert(key);
+            return Ok(());
+        }
         if self.manifest.is_none() {
             let found = Manifest::find(&self.root).map_err(|msg| Error::parse(t.span, msg))?;
             self.manifest = Some(found);
@@ -621,7 +658,23 @@ impl Parser {
             None => None,
         };
         // The joined path gives the next directory; the canonical one identifies the file.
-        let joined = declared.unwrap_or_else(|| self.dir.join(&path));
+        // Saved skills under `<project>/.gloam/skills/` are importable as `skills/<name>.glm`.
+        let joined = match declared {
+            Some(path) => path,
+            None => {
+                let direct = self.dir.join(&path);
+                if direct.exists() {
+                    direct
+                } else {
+                    let via_skills = self.root.join(".gloam").join(&path);
+                    if via_skills.exists() {
+                        via_skills
+                    } else {
+                        direct
+                    }
+                }
+            }
+        };
         let cannot = |e: std::io::Error| {
             let msg = format!("cannot import '{path}' ({}): {e}", joined.display());
             Error::parse(t.span, msg)
@@ -800,7 +853,7 @@ impl Parser {
 
     fn expect_type_name(&mut self) -> Result<String, Error> {
         let (name, span) = self.expect_ident()?;
-        if matches!(name.as_str(), "int" | "float" | "bool" | "str" | "any" | "duration") {
+        if matches!(name.as_str(), "int" | "float" | "bool" | "str" | "any" | "duration" | "datetime") {
             return Err(Error::parse(span, format!("'{name}' is a built-in type")));
         }
         Ok(name)
@@ -1144,9 +1197,44 @@ impl Parser {
 
     pub fn parse_expr(&mut self) -> Result<Expr, Error> {
         self.enter()?;
-        let r = self.parse_or();
+        let r = self.parse_pipe();
         self.leave();
         r
+    }
+
+    /// `x |> f` is `f(x)`, and `x |> f(a)` is `f(x, a)`.
+    fn parse_pipe(&mut self) -> Result<Expr, Error> {
+        let mut lhs = self.parse_or()?;
+        let mut chain = 0;
+        while self.eat(&Token::Pipe) {
+            self.enter()?;
+            chain += 1;
+            let rhs = self.parse_or()?;
+            let span = join(lhs.span, rhs.span);
+            lhs = match rhs.kind {
+                ExprKind::Call { callee, mut args } => {
+                    let mut piped = Vec::with_capacity(args.len() + 1);
+                    piped.push(lhs);
+                    piped.append(&mut args);
+                    Expr {
+                        kind: ExprKind::Call {
+                            callee,
+                            args: piped,
+                        },
+                        span,
+                    }
+                }
+                _ => Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(rhs),
+                        args: vec![lhs],
+                    },
+                    span,
+                },
+            };
+        }
+        self.depth -= chain;
+        Ok(lhs)
     }
 
     /// One left-associative precedence level. Every operator in a chain counts as one
@@ -1182,7 +1270,19 @@ impl Parser {
     }
 
     fn parse_and(&mut self) -> Result<Expr, Error> {
-        self.binary_level(Self::parse_equality, |t| (t == &Token::AndAnd).then_some(BinOp::And))
+        self.binary_level(Self::parse_bitor, |t| (t == &Token::AndAnd).then_some(BinOp::And))
+    }
+
+    fn parse_bitor(&mut self) -> Result<Expr, Error> {
+        self.binary_level(Self::parse_bitxor, |t| (t == &Token::BitOr).then_some(BinOp::BitOr))
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, Error> {
+        self.binary_level(Self::parse_bitand, |t| (t == &Token::Caret).then_some(BinOp::BitXor))
+    }
+
+    fn parse_bitand(&mut self) -> Result<Expr, Error> {
+        self.binary_level(Self::parse_equality, |t| (t == &Token::Amp).then_some(BinOp::BitAnd))
     }
 
     fn parse_equality(&mut self) -> Result<Expr, Error> {
@@ -1194,11 +1294,19 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, Error> {
-        self.binary_level(Self::parse_term, |t| match t {
+        self.binary_level(Self::parse_shift, |t| match t {
             Token::Lt => Some(BinOp::Lt),
             Token::LtEq => Some(BinOp::Le),
             Token::Gt => Some(BinOp::Gt),
             Token::GtEq => Some(BinOp::Ge),
+            _ => None,
+        })
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, Error> {
+        self.binary_level(Self::parse_term, |t| match t {
+            Token::Shl => Some(BinOp::Shl),
+            Token::Shr => Some(BinOp::Shr),
             _ => None,
         })
     }
@@ -1272,24 +1380,43 @@ impl Parser {
         let mut chain = 0;
         loop {
             let start = expr.span;
-            let kind = if self.eat(&Token::LParen) {
+            let next = if self.eat(&Token::LParen) {
                 let args = self.parse_list_of(&Token::RParen, Self::parse_expr)?;
-                ExprKind::Call {
-                    callee: Box::new(expr),
-                    args,
+                let end = self.prev_span();
+                Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(expr),
+                        args,
+                    },
+                    span: join(start, end),
                 }
             } else if self.eat(&Token::LBracket) {
-                let index = self.parse_expr()?;
-                self.expect(&Token::RBracket)?;
-                ExprKind::Index {
-                    target: Box::new(expr),
-                    index: Box::new(index),
+                let first = self.parse_expr()?;
+                if self.eat(&Token::DotDot) {
+                    // `xs[a..b]` is `slice(xs, a, b)`.
+                    let end_expr = self.parse_expr()?;
+                    let end = self.expect(&Token::RBracket)?;
+                    let span = join(start, end);
+                    Expr {
+                        kind: builtin_call("slice", vec![expr, first, end_expr], span),
+                        span,
+                    }
+                } else {
+                    let end = self.expect(&Token::RBracket)?;
+                    Expr {
+                        kind: ExprKind::Index {
+                            target: Box::new(expr),
+                            index: Box::new(first),
+                        },
+                        span: join(start, end),
+                    }
                 }
             } else if self.eat(&Token::Dot) {
                 let (name, name_span) = self.expect_ident()?;
-                if self.eat(&Token::LParen) {
+                let (kind, end) = if self.eat(&Token::LParen) {
                     // `recv.name(a, b)` is `name(recv, a, b)`.
                     let rest = self.parse_list_of(&Token::RParen, Self::parse_expr)?;
+                    let end = self.prev_span();
                     let callee = Expr {
                         kind: ExprKind::Ident {
                             name,
@@ -1299,28 +1426,35 @@ impl Parser {
                     };
                     let mut args = vec![expr];
                     args.extend(rest);
-                    ExprKind::Call {
-                        callee: Box::new(callee),
-                        args,
-                    }
+                    (
+                        ExprKind::Call {
+                            callee: Box::new(callee),
+                            args,
+                        },
+                        end,
+                    )
                 } else {
                     // `recv.name` is `recv["name"]`.
                     let index = Expr {
                         kind: ExprKind::Str(name.into()),
                         span: name_span,
                     };
-                    ExprKind::Index {
-                        target: Box::new(expr),
-                        index: Box::new(index),
-                    }
+                    (
+                        ExprKind::Index {
+                            target: Box::new(expr),
+                            index: Box::new(index),
+                        },
+                        name_span,
+                    )
+                };
+                Expr {
+                    kind,
+                    span: join(start, end),
                 }
             } else {
                 break;
             };
-            expr = Expr {
-                kind,
-                span: join(start, self.prev_span()),
-            };
+            expr = next;
             self.enter()?;
             chain += 1;
         }

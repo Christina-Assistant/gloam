@@ -9,6 +9,94 @@
 
 ---
 
+# 通用化路线：从「日志分析脚本」到「通用脚本语言」
+
+**需求**：gloam 不应该只为分析日志和做启动检查而存在。保留单文件、零依赖、渐进类型、确定性内核这些特点，把语言和标准库补成能写**运维自动化、数据处理、配置生成、CLI 小工具、API 集成**等日常脚本的通用语言。
+
+**原则**：
+- 核心语法保持小：新能力优先放进标准库模块（`std/*`），不往核心堆关键字
+- 不追求替代 Python / JS / Go：定位是「比 shell 规范、比 Python 轻、能单文件分发」的胶水脚本语言
+- 日志分析是第一个杀手级场景，不是唯一场景：`match` 模板、`duration`、`expect timeline` 保持一等能力，不退化
+- 标准库同样受能力清单约束（与下文 P1 沙箱、S1 效果标注统一）：文件系统、进程、网络按模块授权
+
+## 现状缺口（对照通用脚本需求）
+
+| 领域 | 现状 | 需要 |
+| --- | --- | --- |
+| 字符串 | `split`/`trim`/`replace`/`starts_with`/`contains` | 切片、`ends_with`、大小写、`find`/`index_of`、`join`、字符码、正则 |
+| 集合 | `push`/`pop`/`keys`/`sort`/`sum`/`avg`/`min`/`max`/`map`/`filter`/`reduce` | 删键、`values`/`entries`、切片 `xs[1..3]`、去重、`zip`/`enumerate`、比较器排序 |
+| 数值 | `int`/`float` 四则与取模、`to_int`/`to_float` | 位运算、`abs`/`floor`/`ceil`/`round`/`sqrt`/`pow` |
+| 时间 | 只有 `duration`（ms/s/min/h） | `datetime` 值、当前时间、`sleep`、解析/格式化、时区 |
+| 文件 | `read_lines`/`write_file`/`append_file` | 列目录/递归遍历、存在性与 stat、mkdir/rm/rename/copy、路径拼接、二进制读写 |
+| 系统 | 只有 `args()` | `env`、退出码、stdin 读取、cwd、受控执行子进程 |
+| 数据格式 | `to_json`/`from_json` | CSV/TSV、JSONL、TOML/YAML 读取、压缩包 |
+| 网络 | 无（`gloam fetch` 除外） | 可选 `std/http` 客户端与最小服务端，受能力清单控制 |
+| 错误处理 | `try`/`catch e`（字符串） | 结构化错误、`defer`/`finally`、自定义错误 |
+| 模块 | 文件级 `import` + `gloam.toml` 依赖 | 命名空间模块、`std/*` 标准库、语义化版本约束 |
+| 工具链 | `run`/`check`/`repl`/`fetch` | `fmt`、`test`、`doc`、`new` 脚手架、包索引、LSP/编辑器支持 |
+
+## 阶段 v0.3 — 让日常脚本写得动（语言核心）
+
+- [x] **字符串补全**：`s[i..j]` 切片、`ends_with`、`upper`/`lower`、`find`/`index_of`、`join(xs, sep)`、`chars(s)`、`repeat`、`ord`/`chr`（`pad` 待补）
+- [ ] **正则**：`std/regex` 模块（`match`/`find_all`/`replace`，RE2 风格子集，避免回溯爆炸），不放进核心语法
+- [x] **集合补全**：`delete(m, k)`、`values(m)`、`entries(m)`、列表切片 `xs[1..3]`、`concat`、`unique`、`zip`、`enumerate`、`sort_by(xs, cmp)`
+- [x] **数学内置**：`abs`、`floor`、`ceil`、`round`、`sqrt`、`pow`，位运算 `& | ^ << >>`
+- [x] **`datetime` 类型**：像 `duration` 一样独立于数字；`now()`、`parse_time`/`format_time`、`sleep(d)`（`duration` 增加 `us`/`day` 待补）
+- [ ] **命名参数与默认值**：`fn serve(port: int = 8080, host: str = "127.0.0.1")`（同时服务 `ai.*` 调用，见 S1）
+- [x] **管道操作符 `|>`**：`read_lines(p) |> filter(fn(l) => l.contains("ERROR")) |> len()`
+- [ ] **结构化 `match`**：在现有日志行模板之外支持值模式：字面量、列表 `[first, ..rest]`、字典/struct 解构（与 S1 合并推进）
+- [ ] **资源释放**：`defer { ... }` 或 `try ... finally`，保证文件句柄等在出错时也关闭
+- [ ] **流式读取**：`for line in file_lines(path)`（或迭代器协议），大文件不再整份读入内存
+- [ ] **错误信息更友好**：未定义键/索引/越界统一带代码位置与候选建议（与 P0 错误码共用）
+
+## 阶段 v0.4 — 标准库成形（`std/*`）
+
+标准库以 `.glm` 源码或轻量 Rust 内置随二进制分发，不联网、不引入外部依赖；能力清单可审计。
+
+- [ ] `std/fs`：`list_dir`、`walk`（递归 + glob）、`exists`、`stat`（大小/修改时间）、`mkdir`、`remove`、`rename`、`copy`、`path_join`/`basename`/`dirname`/`ext`
+- [ ] `std/os`：`env(name)`、`env_all()`、`set_exit_code`、`cwd()`、`read_stdin()`、`exec(cmd, args)` 返回 `{code, stdout, stderr}`（沙箱下默认禁用，需授权）
+- [ ] `std/time`：配合 `datetime` 的解析/格式化/时区
+- [ ] `std/csv` / `std/jsonl`：带表头解析为 struct 列表、流式行读写
+- [ ] `std/encoding`：base64、hex、URL encode/decode、sha256、gzip 压缩解压
+- [ ] `std/rand`：`rand_int`/`rand_float`/`shuffle`，支持显式种子（与 S4 注入式随机源统一）
+- [ ] `std/http`：`http.get`/`http.post`（JSON 请求体）+ 最小 `http.serve`；受能力清单、`--offline` 与超时/重试约束
+- [ ] `std/cli`：`flag("--port", default: 8080)`、位置参数、自动 `--help`
+- [ ] `std/toml`：读取 `gloam.toml` 同款语法，脚本可读自己的配置
+- [ ] `std/log`：文本 / JSON 行结构化输出
+- [ ] `std/test`：`test "名字" { ... assert(...) }` 与 `expect` 风格断言，跑在 `gloam test`
+- [ ] 标准库清单与 `gloam doc --json` 对接，自动生成文档避免漂移
+
+## 阶段 v0.5 — 工具链与生态
+
+- [ ] **`gloam fmt`**：统一格式，减少 diff 噪音（与 P0 同项，通用化后优先级提高）
+- [ ] **`gloam test`**：跑 `*_test.glm`，输出通过/失败统计；可选 `--filter`、`--json`
+- [ ] **`gloam new <模板>`**：`script` / `cli` / `lib` 项目脚手架（含 `gloam.toml`、示例、测试）
+- [ ] **包管理增强**：语义化版本约束、本地 registry 索引；或明确只支持 git 仓库 + lock，保持简单
+- [ ] **LSP**：补全、跳转、诊断、格式化；提供 VS Code 扩展与 TextMate 语法高亮
+- [ ] **调试**：`gloam --inspect` 断点/单步（基于 VM 指令到源码位置的映射），至少支持出错时查看栈帧和局部变量
+- [ ] **任务运行器**：`gloam.toml` 写 `[tasks] build = "..."`，`gloam task build`，覆盖常见 Makefile 场景
+- [ ] **性能**：字符串拼接与循环优化、常量折叠、内联缓存；目标：百万行日志/CSV 秒级处理
+- [ ] **并发（后置）**：`spawn` + channel 或 async，等真实需求出现再做，不提前复杂化
+
+## 典型场景示例（补齐 `examples/`）
+
+- [ ] **运维自动化**：批量重命名、按日期归档文件、清理旧文件、汇总多个服务状态
+- [ ] **数据处理**：CSV 清洗/去重/分组聚合/生成报表，JSONL 统计分析
+- [ ] **配置生成**：模板渲染生成 nginx / k8s / JSON 配置
+- [ ] **API 集成**：调 JSON REST API、分页拉取、格式化输出
+- [ ] **CLI 小工具**：带参数解析与 `--help` 的小命令（如 `gloam-grep`、`gloam-count`）
+- [ ] **集成测试**：起服务 → 等日志/端口（复用 `expect timeline`）→ 发请求 → 断言
+- [ ] **日志分析主线保留**：现有三个示例保留，并扩展「多服务启动时序 + 超时报告」
+
+## 明确不做
+
+- 不做通用 Web 框架、ORM、GUI 框架（AI 训练能力见 `gloam-train` 方向）
+- 不引入重型运行时依赖，保持单文件 exe、无第三方运行时
+- 不在核心语法里堆特殊语法，新能力优先标准库模块
+- 不为了「通用」牺牲日志分析体验：`match` 模板、`duration`、`expect timeline` 不退化
+
+---
+
 # 成长型语言与 gloam-ai 模块
 
 **需求**：把 gloam 做成"成长型语言"——调用 AI 时自己也能成长，但成长必须是**经过验证、可回滚的资产持续积累**，而不是运行时随意改写自己。原则：**AI 提出 → 编译器和测试把关 → 技能沉淀 → 下次优先复用 → 失败反例回流训练**。
@@ -39,15 +127,130 @@
 - [x] `gloam-ai/src/provider.rs`：`Provider` trait + `VesperProvider`（OpenAI 兼容 `/chat/completions`，默认 `http://127.0.0.1:8000/v1`，纯 HTTP 传输，HTTPS 需本地代理）
 - [x] `gloam-ai/src/json.rs`：零依赖最小 JSON 解析/序列化
 - [x] CLI：`gloam skills list | show <name> | verify <name> | remove <name>`；`.gitignore` 忽略 `.gloam/`
-- [ ] 技能入库前自动跑 `gloam check` + spec（把 `gloam-lang` 接入 `gloam-ai` 的保存流程）
-- [ ] `gloam do`：自然语言 → 生成脚本 + spec → check → 沙箱运行 → 自动修复 → 保存为技能
-- [ ] 技能检索优先：任务先查技能库（当前 `search` 为子串匹配，后续接 `std/vec` 向量检索），命中则直接复用不调 AI
-- [ ] 技能调用/复用 API：把技能作为带类型模块加载进脚本（`import "skills/xxx.glm"` 或自动导出工具 schema）
-- [ ] L2 归纳器：录制 `ai.*` 输入输出 → 规则/`match` 模板归纳 → 留出集验证 → 晋升为 `learned` 技能（保留 AI 兜底与一键撤销）
-- [ ] 失败反例库：judge 失败自动最小化并固化为确定性回归用例
-- [ ] 成长指标接入 `gloam do` / 运行时并写入 `GrowthMetrics`
-- [ ] `gloam skills` 扩展到 `promote` / `search` / `stats`；`gloam skills verify --all`
+- [x] 技能入库前自动跑 `gloam check`（`skills add` / `promote` / `distill` / `do --save`）；spec 块尚未实现
+- [x] `gloam do`：自然语言 → 生成脚本 → check → 沙箱运行 → 自动修复（3 轮）→ `--save` 保存为 verified 技能（spec 块待做）
+- [x] 技能检索优先：`gloam do` 先查技能库，命中且沙箱运行有输出就直接复用不调 AI（子串匹配；向量检索待做）
+- [x] 技能调用/复用 API：`import "skills/<name>.glm"` 加载已保存技能（自动导出工具 schema 待做）
+- [x] L2 归纳器：录制 `ai.classify`/`ai.extract` 输入输出 → 精确表/关键词规则归纳 → 留出集验证 → 晋升为 `learned` 技能（调用方回退 AI；`skills remove` 撤销）
+- [x] 失败反例库：`ai.judge` 判否时按行去空去重最小化并固化到 `.gloam/counterexamples/`，`skills counterexamples` 查看/清空
+- [x] 成长指标接入 `gloam do` / 运行时并写入 `GrowthMetrics`（regressions / human_edits 计数器已定义，尚无写入方）
+- [x] `gloam skills` 扩展到 `promote` / `search` / `stats` / `distill` / `counterexamples`；`gloam skills verify --all`
 - [ ] 将技能库与 Vesper 训练流水线打通（成功技能 → 工具调用 SFT 数据；修复轨迹 → 修复语料）
+
+---
+
+# 训练语言方向（gloam-train）
+
+**需求**：用 gloam 写训练代码去训模型——把 gloam 专门设计为"训练 AI 的语言"。
+
+**定位**：Rust 原生、单文件、渐进类型的 **AI 训练 / 微调 DSL**——gloam 负责描述模型、训练循环、数据、评测和实验，算力交给 Rust 后端（Candle / CUDA）。目标是小模型训练、LoRA 微调与训练编排，**不替代 PyTorch 训练大模型或分布式训练**。
+
+**原则**：VM 只负责调度与求导记录，**逐元素计算不能走解释器**；张量算子整体下沉到 Rust/CUDA。核心 `gloam-lang` 保持轻量：训练能力放在独立 crate（`gloam-train`）或 `std/nn` + candle feature。
+
+## 现状缺口
+
+| 缺口 | 现状 | 需要 |
+| --- | --- | --- |
+| 数值计算 | 只有标量 `int`/`float` + list/map | 一等公民 **Tensor**：dtype（f16/bf16/f32）+ shape，算子下沉 |
+| 自动求导 | 无 | tape 或计算图反向传播；`grad(loss, params)` |
+| 类型系统 | 渐进类型 + 槽位解析 | **形状类型** `Tensor[[B, T, D], f32]`、广播检查；动态维用 `any`/符号维 |
+| 算子 / 网络层 | 约 30 个字符串/集合内置 | matmul、softmax、layer_norm、attention、embedding、cross_entropy 等；`linear`/`relu` 等层 |
+| 优化器 | 无 | AdamW / Muon（算法参考 Vesper `forge/micro_forge.py`） |
+| 数据 / 检查点 | 只有 `read_lines` | DataLoader/batch、tokenizer、safetensors 存取、随机种子与确定性 |
+| 性能 | 字节码 VM 解释执行 | 张量算子整体下沉（Candle / CUDA），gloam 只构图与调度 |
+| 设备 / 并发 | 单线程 | CPU / CUDA 切换；多卡、数据并行后置 |
+
+## 设计蓝图
+
+### 语言层（目标写法示意）
+
+```
+import "std/nn";
+import "std/train";
+
+struct Config { hidden: int, lr: float, epochs: int }
+
+let data = dataset.csv("iris.csv", label: "species");
+let net = nn.sequential([
+    nn.linear(4, 32),
+    nn.relu(),
+    nn.linear(32, 3),
+]);
+
+let opt = opt.adamw(net.params(), lr: 1e-3, weight_decay: 0.01);
+for epoch in 0..config.epochs {
+    for batch in data.batches(64).shuffle(seed: 42) {
+        let logits: Tensor[[64, 3], f32] = net(batch.x);
+        let loss = nn.cross_entropy(logits, batch.y);
+        opt.step(grad(loss, net.params()));
+    }
+    print(f"epoch {epoch} loss {loss}");
+}
+```
+
+语言特性清单：
+
+- **Tensor 类型与形状检查**：`Tensor[[B, 4], f32]`，`B` 可为符号维或 `any`；形状不匹配在执行前报 `error[type]`（带 span）
+- **可微函数**：`fn forward(x: Tensor) -> Tensor` 由张量算子组合即可微分；`grad(loss, params)` 类似 JAX 的 `grad`
+- **设备与 dtype 标注**：`with device: cuda, dtype: bf16 { ... }`，CPU/CUDA 同一份代码
+- **确定性训练**：种子、数据顺序、算子确定性开关进配置，可回放
+- **效果 / 能力标注**：`with gpu`、`with net`，训练脚本能力清单可审计，适合沙箱运行 AI 生成的训练代码
+- **类型化检查点**：`save_safetensors(path, net)` 按参数类型/形状校验，加载不匹配直接报错
+- **实验即值**：`run = train(net, data, opt, epochs: 3)` 记录超参、种子、数据哈希、loss 曲线，便于对比复现
+- **复用现有语法**：`struct` 定义超参/配置、`match` 处理实验日志、f-string 打印指标
+
+### 运行时架构
+
+```
+gloam 源码（训练脚本 / 模型定义）
+   │ 编译为字节码 + 张量算子调用
+   ▼
+gloam VM：调度、自动求导 tape、形状 / 类型检查、标量控制流
+   │ 张量算子整体下沉
+   ▼
+Rust 后端：Candle + CUDA（线代 / 卷积 / attention / 归约）
+   ▼
+设备（CPU / GPU） · safetensors 检查点 · tokenizer / 数据集
+```
+
+- 自动求导两条路线：**tape 式**（算子执行时记录，`grad` 逆序回放，适合原型）→ **计算图/融合**（图优化、内存复用、混合精度，性能路线）
+- 与 Vesper 衔接：gloam 写 LoRA 微调 / 小模型训练，Vesper 提供本地推理、权重目录 `C:\Vesper-model`；也可用 Vesper 当教师生成训练数据
+
+## 定位与差异化
+
+对比 Mojo、Triton、JAX、tinygrad、Burn、Candle，gloam 的组合差异：
+
+1. **单文件、零依赖、可嵌入**：一条命令跑训练/微调/评测脚本，不依赖 Python 环境
+2. **渐进类型 + 形状检查 + 效果标注**：执行前发现形状错、设备错，适合 AI 生成训练代码
+3. **可复现与可审计**：种子、数据哈希、配置/模型版本、trace 回放
+4. **与 Vesper 一体**：同一生态里做数据生成、训练、评测、部署推理
+
+## 实施阶段
+
+- [x] **M0 训练编排 DSL**（1～2 周）：不做张量计算，只描述实验（模型结构配置、数据集、超参、评测、checkpoint、调用 Vesper/Python 训练脚本），`gloam train run recipe.glm`
+  - 已落地：`import "std/train"`（`train.start/exec/metric/finish/metrics/runs/run`）、`exec`、`read_csv`/`read_jsonl`/`write_jsonl`、`env`/`exists`/`mkdir`/`read_text`、`gloam train run|list`、`examples/train_recipe.glm`；评测/checkpoint 约定由外部脚本约定，暂无专门语法
+- [x] **M1 Tensor + autograd 原型**（纯 Rust 实现，未引入 Candle；Candle/CUDA 后置到 M3）
+  - 已落地（M1-lite）：`gloam-ai/src/model.rs` 纯 Rust 零依赖 MLP 分类器（ReLU/Tanh、softmax 交叉熵、AdamW、seed 确定性、留出集），`std/train` 的 `train.fit/predict/models/model/params/layer_params`，模型存 `.gloam/models/<name>.json`（含权重/超参/指标/数据与配置哈希），`gloam model list|show|params [--json]` 查看模型参数等信息，示例 `examples/train_iris.glm`
+  - 已落地（`std/nn`）：`src/tensor.rs` 的 `Tensor` 值（`Value::Tensor`、静态类型 `Tensor`）与隐式计算图反向传播；逐元素 `+ - * /`（NumPy 广播）、一元 `-`、`nn.matmul`、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`、`nn.cross_entropy`（类别索引 / one-hot）；`nn.linear`/`nn.sequential`/`nn.forward`/`nn.params`、`nn.grad(loss, params)`、`nn.sgd`/`nn.adamw`/`nn.step`、`nn.table`/`nn.select`/`nn.randperm`、`nn.save`（导出到 `.gloam/models/`，与 `gloam model show|params` 打通）；训练循环由 gloam 脚本自己写，VM 与树遍历后端结果一致；`src/tensor.rs` 单元测试用有限差分对照解析梯度（gradcheck）
+  - 尚未做：形状类型 `Tensor[[B, T, D], f32]`（目前只有 `Tensor` 类型，形状在运行时检查）、对任意 gloam 函数求导的 `grad`（目前按 `std/nn` 算子构图）、Candle/CUDA 后端（M3）、回归/MSE 等其他损失、dropout/卷积等层、f16/bf16、safetensors 格式、`nn` 模块的静态 `check_call` 类型规则（目前运行时检查参数）
+- [ ] **M2 小 Transformer 自包含训练**（数月）：LayerNorm / RoPE / Attention / LoRA / AdamW / Muon + tokenizer + safetensors + seed 回放；单 exe 训练 `micro_forge.py` 规模模型
+- [ ] **M3 GPU / 微调**：Candle CUDA 后端、bf16、LoRA 微调小模型（如 Qwen 1.5B adapter），与 Vesper 权重/推理互通
+- [ ] **M4 可微编程**：任意 gloam 函数可 `grad`，图优化、混合精度、kernel DSL（研究方向，长期）
+
+各阶段需要落地的改造点：
+
+- [x] `value.rs` / `types.rs`：新增 `Tensor` 值与 `Tensor` 静态类型（`Tensor[[...], dtype]` 形状类型与 dtype 待做）
+- [x] `builtins.rs` + `src/tensor.rs` / `src/nn.rs`：张量算子、层、优化器、数据加载（tokenizer、safetensors 待做）
+- [x] `interp.rs` / `vm.rs`：算子调度与 autograd 图（两个后端共用 `interp::binary` 与 `tensor` 模块；设备上下文待做）
+- [x] 测试：数值梯度对照（`src/tensor.rs` 单元测试）、形状/广播错误用例、小模型确定性训练回归（`tests/nn.rs`，VM 与树后端逐位一致）
+
+## 风险与不做
+
+- **不替代 PyTorch 训练大模型 / 分布式训练**：kernel 生态、通信库、FSDP/ZeRO 等是团队级投入，不是语言设计能解决的
+- **不逐标量解释执行张量运算**：热路径必须下沉到 Candle/CUDA，否则只是玩具
+- **不把 GPU 依赖塞进核心**：训练能力放 `gloam-train` / feature，`gloam` 单文件 exe 保持轻量
+- **数值正确性优先**：每个算子都要有 `gradcheck` 和混合精度数值稳定性测试
+- **AI 生成的训练代码要受控**：沙箱、能力清单、预算、数据/结果可复现
 
 ---
 
@@ -73,20 +276,20 @@
   - tools：`gloam_check`、`gloam_run`（走沙箱）、`gloam_repl`（持久会话）
   - resources：语言参考 / 示例脚本；prompts："写 gloam 脚本"模板
   - 新增：`src/bin/gloam-mcp.rs`
-- [ ] **常用系统内置函数**：`env()`、当前时间/日期格式化、目录列举、`fail` 之外的结构化错误、正则
+- [ ] **常用系统内置函数**：`env()`、当前时间/日期格式化、目录列举、`fail` 之外的结构化错误、正则（`env`/`exec`/`mkdir`/`exists`/`read_csv`/`read_jsonl`/`write_jsonl` 已加；目录列举与正则待做）
   - 涉及：`src/builtins.rs`（`NATIVES` + `check_call` 类型规则）
 
 ## P2 — 可选 `std/ai` 模块
 
-- [ ] **模块与配置**：`import "std/ai";`，`gloam.toml` 增加 `[ai]` 配置（provider / base_url / model / api_key 环境变量）
+- [x] **模块与配置**：`import "std/ai";`，`gloam.toml` 增加 `[ai]` 配置（base_url / model / api_key_env / temperature / max_tokens / timeout_secs / retries / prompt_version）
   - 兼容 Vesper：`base_url = "http://127.0.0.1:8000/v1"`
-- [ ] **基础调用**：`ai.ask(prompt)`、`ai.classify(text, labels: [...])`
-- [ ] **类型驱动结构化抽取**：`ai.extract(text, schema: Incident) -> Incident`
+- [x] **基础调用**：`ai.ask(prompt)`、`ai.classify(text, labels: [...])`
+- [x] **类型驱动结构化抽取**：`ai.extract(text, Incident)`：struct 生成 JSON Schema，模型返回后按字段类型校验
   - `struct` / `enum` 生成 JSON Schema；模型返回后按 gloam 类型校验
   - 涉及：`src/types.rs`、`src/value.rs`、新 `ai` 模块
 - [ ] **工具调用**：`ai.agent(goal, tools: [fn ...])`，把 gloam 函数暴露成工具
-- [ ] **可复现缓存**：AI 响应录制到 `.gloam/ai-cache/`，`--offline` 只读缓存不联网
-- [ ] **超时 / 重试 / token 上限 / 流式输出**，错误区分"模型返回格式不对"与"网络失败"
+- [x] **可复现缓存**：AI 响应录制到 `.gloam/ai-cache/`，`--offline` 只读缓存不联网
+- [x] **超时 / 重试 / token 上限**，错误区分"模型返回格式不对"与"网络失败"（流式输出待做）
 - [ ] **测试断言**：`expect ai.judge("...", reply)` 模糊断言（确定性断言继续用 `expect timeline`）
 
 ## P3 — 与 Vesper 生态打通
@@ -148,7 +351,7 @@
 - [ ] **注入式时钟与随机源**：`now()` / 随机数在测试/回放时由运行时注入
 - [ ] **预算块**：`with budget tokens: 20000, cost: 0.05 { ... }` 与 `--budget`，超限立即失败并报告各调用花费
 - [ ] **版本化 prompt 模板**：`prompt Explain = "..." with {log: str}`，编译期检查占位符；模型版本与模板一起进缓存 key
-- [ ] **置信度 / 弃权**：`ai.extract` 可返回置信度或 `nil`，`require(conf > 0.8)` 才继续
+- [ ] **置信度 / 弃权**：`ai.extract` 可返回置信度或 `nil`，`require(conf > 0.8)` 才继续（已加 `ai.vote` 多数投票）
 - [ ] **多数投票 / 一致性**：`ai.vote(prompt, n: 3)` / `ai.consensus`
 - [ ] **能力清单**：`gloam.toml` 的 `[capabilities]`（`fs.read = ["logs/**"]`, `net = false`, `ai = true`），沙箱按清单授权
 

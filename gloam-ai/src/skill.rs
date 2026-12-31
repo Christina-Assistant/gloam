@@ -71,13 +71,38 @@ impl Skill {
         prompt_version: impl Into<String>,
         source: &str,
     ) -> Self {
+        Self::new(
+            name,
+            description,
+            signature,
+            capabilities,
+            model,
+            prompt_version,
+            Origin::Ai,
+            source,
+        )
+    }
+
+    /// Create a draft skill with explicit provenance. The caller sets `status`
+    /// (e.g. `Verified` only after `gloam check` passed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        signature: impl Into<String>,
+        capabilities: Vec<String>,
+        model: impl Into<String>,
+        prompt_version: impl Into<String>,
+        origin: Origin,
+        source: &str,
+    ) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
             signature: signature.into(),
             capabilities,
             status: SkillStatus::Draft,
-            provenance: Provenance::new(model, prompt_version, Origin::Ai, source),
+            provenance: Provenance::new(model, prompt_version, origin, source),
         }
     }
 

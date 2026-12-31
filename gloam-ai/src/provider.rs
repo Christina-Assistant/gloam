@@ -58,12 +58,61 @@ pub trait Provider {
     fn complete(&self, request: &ChatRequest) -> Result<String, ProviderError>;
 }
 
+/// Settings for the optional AI bridge, typically from `gloam.toml`'s `[ai]`
+/// section with environment variables as fallbacks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub timeout: Duration,
+    pub retries: u32,
+    pub prompt_version: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:8000/v1".to_owned(),
+            model: "vesper".to_owned(),
+            api_key: None,
+            temperature: Some(0.0),
+            max_tokens: None,
+            timeout: DEFAULT_TIMEOUT,
+            retries: 2,
+            prompt_version: "v1".to_owned(),
+        }
+    }
+}
+
+impl AiConfig {
+    pub fn provider(&self) -> VesperProvider {
+        VesperProvider::new(&self.base_url, self.api_key.clone())
+            .with_timeout(self.timeout)
+            .with_retries(self.retries)
+    }
+
+    pub fn request(&self, system: Option<String>, prompt: String) -> ChatRequest {
+        ChatRequest {
+            model: self.model.clone(),
+            system,
+            prompt,
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VesperProvider {
     /// Base URL including the API prefix, e.g. `http://127.0.0.1:8000/v1`.
     pub base_url: String,
     pub api_key: Option<String>,
     pub timeout: Duration,
+    /// Extra attempts after a retryable failure (I/O, HTTP 429 or 5xx).
+    pub retries: u32,
 }
 
 impl VesperProvider {
@@ -72,6 +121,7 @@ impl VesperProvider {
             base_url: base_url.into(),
             api_key: api_key.filter(|key| !key.trim().is_empty()),
             timeout: DEFAULT_TIMEOUT,
+            retries: 0,
         }
     }
 
@@ -84,6 +134,11 @@ impl VesperProvider {
         self.timeout = timeout;
         self
     }
+
+    pub fn with_retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
+        self
+    }
 }
 
 impl Default for VesperProvider {
@@ -92,9 +147,26 @@ impl Default for VesperProvider {
     }
 }
 
+fn retryable(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::Io(_) => true,
+        ProviderError::Http { status, .. } => *status == 429 || *status >= 500,
+        _ => false,
+    }
+}
+
 impl Provider for VesperProvider {
     fn complete(&self, request: &ChatRequest) -> Result<String, ProviderError> {
-        post_chat(&self.base_url, self.api_key.as_deref(), self.timeout, request)
+        let mut attempt = 0;
+        loop {
+            match post_chat(&self.base_url, self.api_key.as_deref(), self.timeout, request) {
+                Err(error) if attempt < self.retries && retryable(&error) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+                }
+                other => return other,
+            }
+        }
     }
 }
 

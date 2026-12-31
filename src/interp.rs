@@ -428,6 +428,7 @@ pub(crate) fn unary(op: UnOp, v: Value, span: Span) -> Result<Value, Error> {
             .map(Value::Int)
             .ok_or_else(|| rt(span, "integer overflow")),
         (UnOp::Neg, Value::Float(x)) => Ok(Value::Float(-x)),
+        (UnOp::Neg, Value::Tensor(t)) => Ok(Value::Tensor(crate::tensor::neg(&t))),
         (UnOp::Not, v) => Ok(Value::Bool(!v.is_truthy())),
         (UnOp::Neg, other) => Err(rt(
             span,
@@ -448,6 +449,9 @@ fn compare<T: PartialOrd + ?Sized>(op: BinOp, a: &T, b: &T) -> bool {
 /// Arithmetic and comparison on two evaluated operands. Integer arithmetic is
 /// checked: overflow is an error, never a panic or a silent wrap (P0-1).
 pub fn binary(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Error> {
+    if matches!(l, Value::Tensor(_)) || matches!(r, Value::Tensor(_)) {
+        return tensor_binary(op, l, r, span);
+    }
     use Value::{Float, Int, Str};
     let overflow = || rt(span, "integer overflow");
     match (op, l, r) {
@@ -458,6 +462,15 @@ pub fn binary(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Error>
         // i64::MIN / -1 and i64::MIN % -1 overflow
         (BinOp::Div, Int(a), Int(b)) => a.checked_div(b).map(Int).ok_or_else(overflow),
         (BinOp::Mod, Int(a), Int(b)) => a.checked_rem(b).map(Int).ok_or_else(overflow),
+        (BinOp::BitAnd, Int(a), Int(b)) => Ok(Int(a & b)),
+        (BinOp::BitOr, Int(a), Int(b)) => Ok(Int(a | b)),
+        (BinOp::BitXor, Int(a), Int(b)) => Ok(Int(a ^ b)),
+        (BinOp::Shl | BinOp::Shr, Int(a), Int(b)) => {
+            if !(0..64).contains(&b) {
+                return Err(rt(span, "shift amount out of range (must be 0..63)"));
+            }
+            Ok(Int(if op == BinOp::Shl { a << b } else { a >> b }))
+        }
         (BinOp::Add, Float(a), Float(b)) => Ok(Float(a + b)),
         (BinOp::Sub, Float(a), Float(b)) => Ok(Float(a - b)),
         (BinOp::Mul, Float(a), Float(b)) => Ok(Float(a * b)),
@@ -485,6 +498,44 @@ pub fn binary(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Error>
             format!("cannot apply '{}' to {} and {}", op.symbol(), a.type_name(), b.type_name()),
         )),
     }
+}
+
+/// Arithmetic on tensors (elementwise with scalar broadcasting) and equality.
+fn tensor_binary(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Error> {
+    use crate::tensor as t;
+    match op {
+        BinOp::Eq => return Ok(Value::Bool(l == r)),
+        BinOp::Ne => return Ok(Value::Bool(l != r)),
+        _ => {}
+    }
+    let scalar = |v: &Value| -> Option<t::TensorRef> {
+        match v {
+            Value::Float(x) => Some(t::scalar(*x)),
+            Value::Int(n) => Some(t::scalar(*n as f64)),
+            _ => None,
+        }
+    };
+    let result = match (op, &l, &r) {
+        (BinOp::Add, Value::Tensor(a), Value::Tensor(b)) => t::add(a, b),
+        (BinOp::Sub, Value::Tensor(a), Value::Tensor(b)) => t::sub(a, b),
+        (BinOp::Mul, Value::Tensor(a), Value::Tensor(b)) => t::mul(a, b),
+        (BinOp::Div, Value::Tensor(a), Value::Tensor(b)) => t::div(a, b),
+        (BinOp::Add, Value::Tensor(a), other) if scalar(other).is_some() => t::add(a, &scalar(other).unwrap()),
+        (BinOp::Add, other, Value::Tensor(b)) if scalar(other).is_some() => t::add(&scalar(other).unwrap(), b),
+        (BinOp::Sub, Value::Tensor(a), other) if scalar(other).is_some() => t::sub(a, &scalar(other).unwrap()),
+        (BinOp::Sub, other, Value::Tensor(b)) if scalar(other).is_some() => t::sub(&scalar(other).unwrap(), b),
+        (BinOp::Mul, Value::Tensor(a), other) if scalar(other).is_some() => t::mul(a, &scalar(other).unwrap()),
+        (BinOp::Mul, other, Value::Tensor(b)) if scalar(other).is_some() => t::mul(&scalar(other).unwrap(), b),
+        (BinOp::Div, Value::Tensor(a), other) if scalar(other).is_some() => t::div(a, &scalar(other).unwrap()),
+        (BinOp::Div, other, Value::Tensor(b)) if scalar(other).is_some() => t::div(&scalar(other).unwrap(), b),
+        _ => {
+            return Err(rt(
+                span,
+                format!("cannot apply '{}' to {} and {}", op.symbol(), l.type_name(), r.type_name()),
+            ))
+        }
+    };
+    result.map(Value::Tensor).map_err(|msg| rt(span, msg))
 }
 
 pub fn call_value(func: Value, args: Vec<Value>, span: Span) -> Result<Value, Error> {

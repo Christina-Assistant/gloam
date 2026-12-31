@@ -32,8 +32,24 @@ impl AiCache {
     /// Stable key for one AI call. Fields are length-prefixed so that different
     /// splits of the same concatenated text never collide.
     pub fn key(model: &str, prompt_version: &str, prompt: &str, input: &str) -> String {
+        Self::key_for(model, prompt_version, None, prompt, input, None, None)
+    }
+
+    /// Like [`key`](Self::key), also covering the system prompt and sampling options
+    /// so that changing any of them does not silently replay an older response.
+    pub fn key_for(
+        model: &str,
+        prompt_version: &str,
+        system: Option<&str>,
+        prompt: &str,
+        input: &str,
+        temperature: Option<f64>,
+        max_tokens: Option<u32>,
+    ) -> String {
         let mut buffer = Vec::new();
-        for part in [model, prompt_version, prompt, input] {
+        let temp = temperature.map(|t| format!("{t:?}")).unwrap_or_default();
+        let tokens = max_tokens.map(|n| n.to_string()).unwrap_or_default();
+        for part in [model, prompt_version, system.unwrap_or(""), prompt, input, &temp, &tokens] {
             buffer.extend_from_slice(&(part.len() as u64).to_le_bytes());
             buffer.extend_from_slice(part.as_bytes());
         }

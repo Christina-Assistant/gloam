@@ -3,7 +3,7 @@
 Gloam（暮光）是用来分析日志和做检查的脚本语言。类型可写可不写，写了就在执行前检查。
 本手册讲怎么用；语法细节见 [SYNTAX.md](SYNTAX.md)。
 
-> 代码尚未编译验证。本手册按源码编写，示例和提示信息都没有实际运行过。
+> 本手册按当前源码编写；示例与内置函数由 `tests/` 下的集成测试覆盖。
 
 ## 1. 安装
 
@@ -41,9 +41,15 @@ gloam hello.glm Gloam       # hello, Gloam
 | `gloam repl` | 交互模式 |
 | `gloam` | 运行演示后进入交互模式 |
 | `gloam fetch` | 下载 `gloam.toml` 里的 Git 包 |
+| `gloam do [--offline] [--save <名字>] "<任务>"` | 让 AI 生成脚本 → 检查 → 沙箱运行 → 自动修复；先查技能库 |
+| `gloam skills list / show <名字> / search <词> / stats / verify ...` | 管理 `.gloam/skills/` 里的已验证技能 |
+| `gloam train run <文件>` / `gloam train list` | 运行训练脚本 / 列出 `runs/` 里的实验记录 |
+| `gloam model list` | 列出 `.gloam/models/` 里训练出的模型 |
+| `gloam model show <名字> [--json]` | 查看模型架构、超参数、指标与权重统计 |
+| `gloam model params <名字> [--layer i] [--limit n] [--json]` | 查看权重与偏置原始数值 |
 | `gloam --version` | 版本号 |
 
-`--tree` 换用树遍历解释器，要写在脚本路径**之前**。
+`--tree` 换用树遍历解释器，`--offline` 只用 AI 缓存回放、`--sandbox` 禁止写文件和读取工作目录之外的文件；这些选项都要写在脚本路径**之前**。
 退出码：0 成功，1 脚本出错，2 命令写错。
 
 **交互模式：** 括号没闭合时自动换行续写，空行强制提交。`:type 表达式` 看类型，`:reset` 清空定义，`:exit` 退出。
@@ -181,10 +187,69 @@ import "boot";
 
 ## 7. 现在做不到的
 
-- 不能执行系统命令或 `adb`，要先把日志导出到本机。
+- `exec(cmd, args)` 可以运行外部命令并取回 `{code, stdout, stderr}`，但 `--sandbox` 下禁用；沙箱也不会限制 CPU / 内存 / 运行时间。
 - 没捕获的运行时错误会结束脚本，需要继续执行的地方用 `try { } catch e { }`。
 - 不识别没有时间戳的日志间隔。
 
-## 8. 安全提示
+## 8. 训练模型
+
+gloam 内置两种训练方式，都只需要一个 exe，不依赖 Python。
+
+### 内置 MLP 分类器（`std/train`）
+
+```
+import "std/train";
+
+let rows = read_csv("examples/iris.csv");
+let model = train.fit("iris_mlp", rows, {
+    "label": "species",
+    "features": ["sepal_length", "sepal_width", "petal_length", "petal_width"],
+    "hidden": [16], "epochs": 60, "batch_size": 8, "lr": 0.05, "seed": 42,
+});
+print(model["total_params"], model["metrics"]["accuracy"]);
+let p = train.predict("iris_mlp", {"sepal_length": "5.0", "sepal_width": "3.4", "petal_length": "1.5", "petal_width": "0.2"});
+print(p["label"], p["confidence"]);
+```
+
+模型保存在 `.gloam/models/<名字>.json`（权重、超参数、每轮指标、数据与配置哈希）。训练后查看：
+
+```bash
+gloam train run examples/train_iris.glm
+gloam model list
+gloam model show iris_mlp
+gloam model params iris_mlp --layer 0 --limit 8
+```
+
+### 自己写网络和训练循环（`std/nn`）
+
+`std/nn` 提供张量、自动求导和层封装，训练循环用 gloam 自己写：
+
+```
+import "std/nn";
+
+let data = nn.table(read_csv("examples/iris.csv"), ["sepal_length", "sepal_width", "petal_length", "petal_width"], "species");
+nn.seed(42);
+let net = nn.sequential([nn.linear(4, 16), "relu", nn.linear(16, 3)]);
+let params = nn.params(net);
+let opt = nn.adamw(params, 0.02, 0.0001);
+for epoch in 0..60 {
+    let order = nn.randperm(data["samples"], epoch);
+    let start = 0;
+    while start < data["samples"] {
+        let batch = nn.select(data["x"], data["y"], slice(order, start, start + 8));
+        let loss = nn.cross_entropy(nn.forward(net, batch["x"]), batch["y"]);
+        nn.step(opt, nn.grad(loss, params));
+        start += 8;
+    }
+}
+let logits = nn.forward(net, data["x"]);
+print(nn.item(nn.cross_entropy(logits, data["y"])), nn.accuracy(logits, data["y"]));
+nn.save("iris_mlp_script", net, {"features": ["sepal_length", "sepal_width", "petal_length", "petal_width"],
+    "label": "species", "classes": data["classes"], "accuracy": nn.accuracy(logits, data["y"]), "samples": data["samples"]});
+```
+
+`nn.save` 写出的模型同样可以用 `gloam model show` / `gloam model params` 查看。完整示例见 `examples/train_mlp.glm`。
+
+## 9. 安全提示
 
 脚本能读取和**覆盖写入**本机任意文件。运行别人的脚本、引用共享盘或 Git 上的包之前，先看一遍内容。

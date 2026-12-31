@@ -19,6 +19,7 @@
 //! recursion may overflow the default 1-8 MB main-thread stack before
 //! [`interp::MAX_CALL_DEPTH`] is reached.
 
+pub mod ai;
 pub mod ast;
 pub mod builtins;
 pub mod compile;
@@ -29,10 +30,13 @@ pub mod json;
 pub mod lexer;
 pub mod manifest;
 pub mod modules;
+pub mod nn;
 pub mod parser;
 pub mod pattern;
 pub mod resolve;
+pub mod tensor;
 pub mod timeline;
+pub mod train;
 pub mod types;
 pub mod value;
 pub mod vm;

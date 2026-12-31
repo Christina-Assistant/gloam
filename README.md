@@ -48,11 +48,23 @@ gloam check hello.glm      # 只做类型检查
 | `gloam repl` | 交互模式 |
 | `gloam` | 先运行内置演示，再进入 REPL |
 | `gloam fetch` | 下载 `gloam.toml` 里声明的 Git 包 |
-| `gloam skills list` | 列出 `.gloam/skills/` 里已保存的 AI 技能 |
-| `gloam skills show <name>` / `verify <name>` / `remove <name>` | 查看元数据 / 校验源码哈希 / 删除技能 |
+| `gloam do [--offline] [--save <name>] "<任务>"` | AI 生成脚本 → 检查 → 沙箱运行 → 自动修复；先查技能库，命中则直接复用 |
+| `gloam train run <file> [args]` | 运行训练编排脚本（同 `gloam <file>`） |
+| `gloam train list` | 列出 `runs/index.jsonl` 里记录过的实验 |
+| `gloam model list` | 列出 `.gloam/models/` 里训练出的模型（结构 / 参数量 / 准确率） |
+| `gloam model show <name>` | 查看模型架构、超参、指标、哈希与权重统计（`--json` 输出机器可读格式） |
+| `gloam model params <name>` | 查看权重与偏置（`--layer <i>`、`--limit <n>`、`--json`） |
+| `gloam skills list` | 列出 `.gloam/skills/` 里已保存的技能 |
+| `gloam skills show <name>` / `verify <name>` / `verify --all` / `remove <name>` | 查看元数据 / 校验源码哈希 / 全量校验 / 删除技能 |
+| `gloam skills add <name> <file>` | 先 `gloam check` 再保存人工技能（verified） |
+| `gloam skills promote <name> <draft\|verified\|reviewed>` | 校验哈希与类型后提升/回退状态 |
+| `gloam skills search <query>` / `stats` | 检索技能 / 技能与成长指标统计 |
+| `gloam skills distill <task> --kind classify\|extract` | 从录制的 AI 调用归纳确定性 `learned` 技能 |
+| `gloam skills counterexamples [list\|clear]` | 查看/清空 `ai.judge` 失败反例 |
 | `gloam --version` / `gloam --help` | 版本号 / 用法 |
 
 - `--vm` / `--tree` 用来切换后端，必须写在脚本路径**之前**（默认 `--vm`）。
+- `--offline` 只读 `.gloam/ai-cache/` 回放 AI 响应，不联网；`--sandbox` 禁止写文件、禁止读取工作目录之外的文件。
 - 退出码：`0` 成功，`1` 脚本出错，`2` 命令写错。
 - **REPL**：括号或字符串未闭合时自动换行续写，空行强制提交。支持 `:type 表达式` 查看类型、`:reset` 清空定义、`:help`、`:exit`。
 
@@ -67,7 +79,7 @@ let limits: {str: duration} = {"camera": 500ms, "audio": 2s};
 let nums: [int] = [1, 2, 3];
 ```
 
-类型写法：`int`、`float`、`bool`、`str`、`nil`、`any`、`[T]`、`{K: V}`、`fn(A) -> R`、`duration`，以及 `struct` / `enum` 名字。`any` 是渐进类型的逃生口，与任何类型兼容。
+类型写法：`int`、`float`、`bool`、`str`、`nil`、`any`、`[T]`、`{K: V}`、`fn(A) -> R`、`duration`、`datetime`，以及 `struct` / `enum` 名字。`any` 是渐进类型的逃生口，与任何类型兼容。
 
 ### 函数与闭包
 
@@ -112,6 +124,19 @@ if elapsed > 1s { print("slow:", elapsed); }   // 打印为毫秒数
 
 时长是独立类型：`duration + int` 会报类型错误，要写成 `t + 5ms`。
 
+### 日期时间（datetime）
+
+```
+let d = parse_time("2024-01-02 03:04:05");   // 省略时间即 00:00:00，按 UTC 解析
+format_time(d, "%Y/%m/%d %H:%M:%S");          // 也支持 %F %T %%
+format_time(d + 1h, "%H:%M");                 // 03:04 → datetime + duration
+let gap = d - parse_time("2024-01-01");       // duration
+let t = now();                                // 当前时间
+sleep(10ms);
+```
+
+`datetime` 与 `duration` 一样是独立类型：`datetime + datetime`、`datetime * int` 都会报类型错误。
+
 ### 字符串与格式化
 
 ```
@@ -119,6 +144,9 @@ let name = "Gloam";
 print(f"hello {name}, 1 + 2 = {1 + 2}");   // f"..." 插值
 "a,b".split(",");  " x ".trim();  "abc".starts_with("a");
 "audio_umd".replace("_", "-");     contains("hello", "ell");
+"Audio.log".ends_with(".log");  "Audio".upper();  "Audio".lower();
+"héllo".find("l");  "hello"[1..4];  "abc".chars();  "ab".repeat(3);
+["a", "b"].join("-");  "A".ord();  chr(0x4e2d);
 ```
 
 注释支持 `//`、`/* ... */`，首行可写 `#!` shebang。标识符和字符串支持 Unicode（例如 `let 总数 = 1;`）。
@@ -134,6 +162,20 @@ let m = {"a": 1, "b": 2};
 m["c"] = 3;
 if m.contains("a") { print(m["a"]); }
 for key in m { print(key, m[key]); }
+m.values();  m.entries();  m.delete("c");
+
+xs[1..3];       // 切片，[20, 30]，负数从末尾数
+xs.unique();  xs.concat(ys);  zip(xs, ys);  enumerate(xs);
+sort_by(xs, fn(a, b) => b - a);
+```
+
+### 管道与位运算
+
+```
+[1, 2, 3, 4] |> filter(fn(x) => x % 2 == 0) |> map(fn(x) => x * 10) |> len();
+// `x |> f(a)` 等价于 `f(x, a)`
+
+6 & 3;  6 | 1;  6 ^ 3;  1 << 4;  256 >> 2;   // 位运算只接受 int
 ```
 
 ### struct 与 enum
@@ -194,11 +236,16 @@ print("音频服务启动正常");
 | 类别 | 函数 |
 |---|---|
 | 输出 / 转换 | `print(...)`、`len(x)`、`typeof(x)`、`str(x)`、`to_int(x)`、`to_float(x)` |
-| 列表 | `push(xs, x)`、`pop(xs)`、`sum(xs)`、`avg(xs)`、`min(xs)`、`max(xs)`、`sort(xs)` |
-| 高阶函数 | `map(xs, f)`、`filter(xs, f)`、`reduce(xs, start, f)` |
-| 字典 / 字符串 | `keys(m)`、`contains(c, x)`、`split(s, sep)`、`trim(s)`、`replace(s, from, to)`、`starts_with(s, prefix)` |
-| 文件 | `read_lines(path)`、`write_file(path, text)`、`append_file(path, text)` |
-| 命令行 | `args()` |
+| 列表 | `push(xs, x)`、`pop(xs)`、`sum(xs)`、`avg(xs)`、`min(xs)`、`max(xs)`、`sort(xs)`、`slice(xs, a, b)`、`concat(a, b)`、`unique(xs)`、`zip(a, b)`、`enumerate(xs)`、`delete(m, k)`、`values(m)`、`entries(m)` |
+| 高阶函数 | `map(xs, f)`、`filter(xs, f)`、`reduce(xs, start, f)`、`sort_by(xs, cmp)` |
+| 字典 / 字符串 | `keys(m)`、`contains(c, x)`、`split(s, sep)`、`trim(s)`、`replace(s, from, to)`、`starts_with(s, prefix)`、`ends_with(s, suffix)`、`upper(s)`、`lower(s)`、`find(s, sub)`、`index_of(s, sub)`、`join(xs, sep)`、`chars(s)`、`repeat(s, n)`、`ord(s)`、`chr(n)` |
+| 数学 | `abs(x)`、`floor(x)`、`ceil(x)`、`round(x)`、`sqrt(x)`、`pow(base, exp)` |
+| 时间 | `now()`、`parse_time(s)`、`format_time(dt, fmt)`、`sleep(d)` |
+| 文件 | `read_lines(path)`、`write_file(path, text)`、`append_file(path, text)`、`read_text(path)`、`exists(path)`、`mkdir(path)`、`read_csv(path)`（表头为键的 map 列表）、`read_jsonl(path)`、`write_jsonl(path, rows)` |
+| 命令行 / 系统 | `args()`、`env(name)`、`exec(cmd, args)` → `{code, stdout, stderr}`（沙箱下禁用） |
+| 训练编排 | `import "std/train";`：`train.start`、`train.exec`、`train.metric`、`train.finish`、`train.metrics`、`train.runs`、`train.run` |
+| 模型训练 | `import "std/train";`：`train.fit`、`train.predict`、`train.models`、`train.model`、`train.params`、`train.layer_params` |
+| 张量 / 自动求导 | `import "std/nn";`：`nn.tensor`、`nn.zeros`、`nn.matmul`、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`、`nn.cross_entropy`、`nn.linear`、`nn.sequential`、`nn.forward`、`nn.params`、`nn.grad`、`nn.sgd`、`nn.adamw`、`nn.step`、`nn.table`、`nn.select`、`nn.randperm`、`nn.save` |
 | JSON | `to_json(x)`、`from_json(s)` |
 | 错误 | `fail(msg)` |
 
@@ -241,6 +288,104 @@ gloam fetch      # 用系统 git 下载 Git 包到 .gloam/packages/，并写 glo
 - `error[runtime]`：运行到一半出错，报错会附带调用链，从内到外
 - 常见错误：`index 0 out of bounds for length 0`（没传参就用 `args()[0]`）、`key ... not found`（先 `contains` 再取）、`cannot apply '+' to duration and int`（写成 `t + 5ms`）
 
+## 训练编排（M0）
+
+`import "std/train";` 把一次训练实验描述成一个值：`train.start(name, config)` 创建 `runs/<name>/`
+并写入 `config.json`（配置）、`meta.json`（种子、配置哈希、数据文件哈希、时间），
+`train.exec(exp, cmd, args)` 调用外部训练脚本（Python / Vesper 等）并把输出追加到 `command.log`，
+`train.metric(exp, step, name, value)` 追加到 `metrics.jsonl`，`train.finish(exp, result)` 写 `result.json`，
+同时在 `runs/index.jsonl` 记录一行，`gloam train list` 可列出。完整示例见 `examples/train_recipe.glm`。
+
+```
+import "std/train";
+
+let config = {"model": {"hidden": 32}, "seed": 42, "lr": 0.001, "epochs": 3};
+let exp = train.start("iris_mlp", config);
+let r = train.exec(exp, "python", ["examples/train_mock.py", exp["config_path"]]);
+train.metric(exp, 1, "loss", 0.5123);
+train.finish(exp, {"exit_code": r["code"]});
+print(exp["dir"], exp["config_hash"], exp["data_hash"]);
+```
+
+M0 只负责编排与记录，不做张量计算；Tensor / autograd 路线见 `TODO.md` 的 M1–M4。
+
+## 进程内模型训练与查看（M1-lite）
+
+`gloam-ai` 自带一个零依赖的小型 MLP 分类器（`gloam_ai::model`），不依赖 Python 或外部库：
+`train.fit(name, rows, config)` 用 AdamW 训练 softmax 交叉熵分类器，模型保存到
+`.gloam/models/<name>.json`。同样的 `seed` 会得到完全相同的权重。
+
+```
+import "std/train";
+
+let rows = read_csv("examples/iris.csv");
+let model = train.fit("iris_mlp", rows, {
+    "label": "species",
+    "features": ["sepal_length", "sepal_width", "petal_length", "petal_width"],
+    "hidden": [16], "epochs": 60, "batch_size": 8, "lr": 0.05, "seed": 42,
+});
+print(model["shapes"], model["total_params"], model["metrics"]["accuracy"]);
+
+let p = train.predict("iris_mlp", {"sepal_length": "5.0", "sepal_width": "3.4", "petal_length": "1.5", "petal_width": "0.2"});
+print(p["label"], p["confidence"]);
+```
+
+配置项（除 `label` 外均可省略）：`features`（默认取除 `label` 外的全部列，排序）、`label`（标签列名）、
+`hidden`（隐藏层大小列表，默认 `[16]`，空列表即线性 softmax）、`activation`（`relu`/`tanh`）、
+`epochs`（20）、`batch_size`（16）、`lr`（0.01）、`weight_decay`（0.0001）、`seed`（42）、
+`val_ratio`（0.2，按 seed 确定性切分留出集；0 表示不切分）。特征值必须是数字字符串。
+
+- `train.fit` 返回模型摘要：`shapes`、`total_params`、`classes`、`metrics`（loss / accuracy / val_* / history）、`data_hash`、`config_hash`、`path`
+- `train.models()` / `train.model(name)` 列出 / 读取摘要；`train.params(name)` 与 `train.layer_params(name, i)` 取原始权重和偏置
+- `train.predict(name, row)` → `{label, confidence, probs: {类别: 概率}}`
+- 完整示例见 `examples/train_iris.glm`；查看模型：`gloam model list`、`gloam model show iris_mlp`、`gloam model params iris_mlp --limit 8`
+
+## 张量、自动求导与手写训练循环（`std/nn`，M1）
+
+`import "std/nn";` 提供张量值、可微算子、隐式计算图反向传播和图/层封装，网络结构和训练循环都由 gloam 脚本自己写：
+
+```
+import "std/nn";
+
+let rows = read_csv("examples/iris.csv");
+let features = ["sepal_length", "sepal_width", "petal_length", "petal_width"];
+let data = nn.table(rows, features, "species");
+let x = data["x"];              // Tensor [60, 4]
+let y = data["y"];              // Tensor [60]  类别索引
+
+nn.seed(42);                     // 参数初始化的确定性种子
+let net = nn.sequential([nn.linear(4, 16), "relu", nn.linear(16, 3)]);
+let params = nn.params(net);     // [w0, b0, w1, b1]
+let opt = nn.adamw(params, 0.02, 0.0001);
+
+for epoch in 0..60 {
+    let order = nn.randperm(data["samples"], epoch);
+    let start = 0;
+    while start < data["samples"] {
+        let batch = nn.select(x, y, slice(order, start, start + 8));
+        let logits = nn.forward(net, batch["x"]);
+        let loss = nn.cross_entropy(logits, batch["y"]);
+        nn.step(opt, nn.grad(loss, params));   // 反向传播并原地更新参数
+        start += 8;
+    }
+}
+let logits = nn.forward(net, x);
+print(nn.item(nn.cross_entropy(logits, y)), nn.accuracy(logits, y));
+
+// 保存后可用同一套查看器：gloam model show iris_mlp_script / gloam model params iris_mlp_script
+nn.save("iris_mlp_script", net, {"features": features, "label": "species",
+    "classes": data["classes"], "loss": 0.0, "accuracy": nn.accuracy(logits, y), "samples": 60});
+```
+
+- **Tensor**：`nn.tensor(嵌套列表)`、`nn.zeros(shape)`、`nn.ones(shape)`、`nn.shape(t)`、`nn.tolist(t)`、`nn.item(t)`（单元素）；静态类型注释 `Tensor` 可用（`let x: Tensor = ...`）。`+ - * /` 支持张量与张量或标量（NumPy 风格广播），一元 `-`，`==`/`!=` 比较数值
+- **可微算子**：`nn.matmul`（2D）、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`（最后一维）、`nn.cross_entropy(logits, targets)`（`logits` 为 `[N, C]`，`targets` 为 `[N]` 类别索引或 `[N, C]` one-hot，返回 0 维张量）
+- **自动求导**：算子结果记录父节点和反向规则，`nn.grad(loss, params)` 从标量 loss 反向传播，返回与参数同形状的梯度张量（loss 没用到的参数给全 0）
+- **层与模型**（就是普通 map）：`nn.linear(in, out)`（Glorot 均匀初始化 + 零偏置，`nn.seed(n)` 控制确定性）、激活层可写成字符串 `"relu"` / `"tanh"` / `"softmax"`；`nn.sequential([...])`、`nn.forward(model, x)`、`nn.params(model)`
+- **优化器**：`nn.sgd(params, lr)`、`nn.adamw(params, lr, weight_decay)`，`nn.step(opt, grads)` 原地更新参数（参数是共享张量，模型里的权重同步变化）
+- **数据**：`nn.table(rows, features, label)` → `{x, y, classes, samples}`（类别按字母序）、`nn.randperm(n, seed)`、`nn.select(x, y, indices)`
+- **保存与查看**：`nn.save(name, model, meta)` 写入 `.gloam/models/<name>.json`，`meta` 需要 `features`、`label`、`classes`，可选 `loss`/`accuracy`/`val_loss`/`val_accuracy`/`samples`/`activation`；之后 `gloam model show <name>`、`gloam model params <name>` 与 `train.fit` 的模型用法相同
+- 完整示例见 `examples/train_mlp.glm`；梯度正确性由 `src/tensor.rs` 的有限差分测试覆盖，VM 与树遍历后端结果一致
+
 ## AI 与成长层（gloam-ai）
 
 仓库是一个 Cargo workspace：
@@ -248,21 +393,49 @@ gloam fetch      # 用系统 git 下载 Git 包到 .gloam/packages/，并写 glo
 - 根包 `gloam-lang`：语言实现与 `gloam` 命令
 - `gloam-ai/`：AI 成长层（零依赖，不增加运行时体积），规划见 [TODO.md](TODO.md)
 
+AI 永远是可选效果（`import "std/ai";` 或 `gloam do` 才会用到），配置写在项目根目录的 `gloam.toml`：
+
+```
+[ai]
+base_url = "http://127.0.0.1:8000/v1"   # 默认本地 Vesper；内置传输只支持 http://
+model = "vesper"
+api_key_env = "VESPER_API_KEY"           # 未设置时回退 GLOAM_AI_API_KEY / OPENAI_API_KEY
+temperature = 0.0
+max_tokens = 512
+timeout_secs = 120
+retries = 2                              # 仅对 I/O、HTTP 429/5xx 重试
+```
+
+```
+import "std/ai";
+
+let label = ai.classify("server crash on boot", ["bug", "question"]);  // -> "bug"
+let answer = ai.ask("用一句话解释这段日志");                              // -> str
+let ok = ai.judge("必须提到服务名", "audio 服务启动超时");                // -> bool；失败写入反例库
+let best = ai.vote("这段日志属于哪类故障？", 3);                        // 多数投票
+
+struct Incident { service: str, ms: int }
+let inc = ai.extract("audio took 120ms", Incident);                    // struct 生成 JSON Schema 并校验
+print(inc.service, inc.ms);                                            // audio 120
+```
+
 现有能力：
 
-- **技能库**（`.gloam/skills/`）：每个 AI 生成的函数保存为 `<name>.glm` + `<name>.json`（签名、能力清单 `pure`/`net`/`ai`、状态 `draft`/`verified`/`reviewed`、来源信息）
-- **溯源**：记录生成模型、prompt 版本、生成时间、源码指纹（FNV-1a），`gloam skills verify` 可检测源码是否被改动
-- **录制/回放缓存**（`.gloam/ai-cache/`）：key 由模型、prompt 版本、prompt 和输入组成，用于可复现的离线回放
-- **AI 蒸馏规则**：`ai.*` 的重复调用只有在留出集 ≥ 20 且通过率 ≥ 95% 时才允许升级为确定性实现
-- **成长指标**（`.gloam/growth.json`）：任务数、技能命中率、AI 调用比、一次通过率、缓存命中率等
-- **Provider 桥**：`VesperProvider` 走 OpenAI 兼容的 `/chat/completions`，默认本地 Vesper `http://127.0.0.1:8000/v1`（内置传输仅支持 `http://`，HTTPS 端点请经本地代理）
+- **配置与 Provider**：`[ai]` 配置 + 环境变量回退；OpenAI 兼容 `/chat/completions`；超时与重试；错误区分网络失败与模型返回格式错误
+- **录制/回放缓存**（`.gloam/ai-cache/`）：key 覆盖模型、prompt 版本、system、prompt、输入、temperature、max_tokens；`--offline` 只读缓存回放
+- **技能库**（`.gloam/skills/`）：`<name>.glm` + `<name>.json`（签名、能力清单、状态 `draft`/`verified`/`reviewed`、溯源）；`import "skills/<name>.glm"` 可直接当模块复用；`add`/`promote`/`distill`/`do --save` 都会先跑 `gloam check`，源码漂移会被拒绝提升
+- **溯源**：记录模型、prompt 版本、生成时间、源码指纹（FNV-1a）、来源 `ai`/`human`/`learned`
+- **L2 蒸馏**：`ai.classify` / `ai.extract` 的成功调用记录到 `.gloam/ai-traces/<task>.jsonl`；`gloam skills distill <task> --kind classify|extract` 归纳确定性规则并在留出集（≥20 条）上验证，通过率 ≥95% 才生成 `learned` 技能（未命中样本由调用方回退到 AI）
+- **失败反例库**（`.gloam/counterexamples/`）：`ai.judge` 判否时按行最小化后固化，可用 `gloam skills counterexamples` 查看
+- **成长指标**（`.gloam/growth.json`）：任务数、技能命中率、AI 调用比、一次通过率、缓存命中率等由运行时与 `gloam do` 自动写入
+- **`gloam do`**：先查技能库，命中且可运行则直接复用；否则调用模型生成脚本 → `gloam check` → 沙箱运行 → 带诊断自动修复（最多 3 轮）→ 可 `--save` 为 verified 技能
 
 > 设计红线：未验证不入库、AI 永远是可选效果、一切可回滚、不运行时自改语法/语义。成长发生在技能库和模型上，约束来自编译器和测试。
 
 ## 限制
 
-- 不能执行系统命令（如 `adb`），需先把日志导出到本机
-- 不能发起网络请求（`gloam fetch` 除外）
+- 普通脚本可用 `exec(cmd, args)` 运行系统命令（`--sandbox` 与 `gloam do` 下禁用）；`adb` 等外部工具需自行安装
+- 普通脚本不能发起网络请求；只有 AI 模块（`std/ai`、`gloam do`）会访问 `http://` 模型服务（不支持 HTTPS，需本地代理），`gloam fetch` 使用系统 git
 - `int` 与 `float` 不会隐式互转，需显式 `to_int` / `to_float`
 - 没有继承或对象方法；`struct` 是构造器，`enum` 是常量集合
 - `match` 只匹配字符串行，不能匹配任意值

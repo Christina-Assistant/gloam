@@ -19,15 +19,18 @@
 //! 不运行时自改语法/语义——成长发生在技能库和模型上，约束来自编译器和测试。
 
 pub mod cache;
+pub mod counterexample;
 pub mod distill;
 pub mod growth;
 pub mod json;
+pub mod model;
 pub mod provenance;
 pub mod provider;
 pub mod skill;
 
 pub use cache::AiCache;
 pub use growth::GrowthMetrics;
+pub use model::{Model, ModelStore, TrainConfig};
 pub use provenance::{Origin, Provenance};
-pub use provider::{ChatRequest, Provider, VesperProvider};
+pub use provider::{AiConfig, ChatRequest, Provider, VesperProvider};
 pub use skill::{Skill, SkillStatus, SkillStore};

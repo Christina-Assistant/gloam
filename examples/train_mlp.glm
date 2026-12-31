@@ -1,0 +1,55 @@
+// M1 示例：用 std/nn 在 Gloam 里自己写网络结构、训练循环和自动求导（不调用 train.fit）
+// 用法：
+//   gloam train run examples/train_mlp.glm
+//   gloam model show iris_mlp_script
+//   gloam model params iris_mlp_script --limit 8
+import "std/nn";
+
+let rows = read_csv("examples/iris.csv");
+let features = ["sepal_length", "sepal_width", "petal_length", "petal_width"];
+let data = nn.table(rows, features, "species");
+let x = data["x"];
+let y = data["y"];
+let n = data["samples"];
+let classes = data["classes"];
+
+nn.seed(42);
+let net = nn.sequential([
+    nn.linear(4, 16),
+    "relu",
+    nn.linear(16, 3),
+]);
+let params = nn.params(net);
+let opt = nn.adamw(params, 0.02, 0.0001);
+
+let epochs = 60;
+let batch_size = 8;
+let last_loss = 0.0;
+for epoch in 0..epochs {
+    let order = nn.randperm(n, epoch);
+    let start = 0;
+    while start < n {
+        let end = min([start + batch_size, n]);
+        let batch = nn.select(x, y, slice(order, start, end));
+        let logits = nn.forward(net, batch["x"]);
+        let loss = nn.cross_entropy(logits, batch["y"]);
+        nn.step(opt, nn.grad(loss, params));
+        start += batch_size;
+    }
+    if epoch % 10 == 0 || epoch == epochs - 1 {
+        let logits = nn.forward(net, x);
+        last_loss = nn.item(nn.cross_entropy(logits, y));
+        print(f"epoch {epoch} loss {last_loss} accuracy {nn.accuracy(logits, y)}");
+    }
+}
+
+let final_logits = nn.forward(net, x);
+let saved = nn.save("iris_mlp_script", net, {
+    "features": features,
+    "label": "species",
+    "classes": classes,
+    "loss": last_loss,
+    "accuracy": nn.accuracy(final_logits, y),
+    "samples": n,
+});
+print("saved:", saved["path"], "params:", saved["total_params"]);

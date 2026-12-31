@@ -7,6 +7,19 @@
 //! boot = { git = "https://example.com/boot.git", rev = "v1.0" }   # a package
 //! ```
 //!
+//! `[ai]` configures the optional AI bridge (`gloam do`, `std/ai`):
+//!
+//! ```text
+//! [ai]
+//! base_url = "http://127.0.0.1:8000/v1"
+//! model = "vesper"
+//! api_key_env = "VESPER_API_KEY"
+//! temperature = 0.0
+//! max_tokens = 512
+//! timeout_secs = 120
+//! retries = 2
+//! ```
+//!
 //! Only this small subset of TOML is read. Paths are taken literally (backslashes
 //! and network shares work) and are relative to the file that declares them.
 //!
@@ -28,11 +41,12 @@ pub enum Dependency {
     Git { url: String, rev: String },
 }
 
-/// The declared dependencies; empty when the project has no manifest.
+/// The declared dependencies and AI settings; empty when the project has no manifest.
 #[derive(Debug, Clone, Default)]
 pub struct Manifest {
     root: PathBuf,
     dependencies: HashMap<String, Dependency>,
+    ai: BTreeMap<String, String>,
 }
 
 impl Manifest {
@@ -50,8 +64,9 @@ impl Manifest {
         };
         let file = root.join(FILE_NAME);
         let text = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-        let entries = parse(&text).map_err(|msg| format!("{}: {msg}", file.display()))?;
-        let dependencies = entries
+        let parsed = parse(&text).map_err(|msg| format!("{}: {msg}", file.display()))?;
+        let dependencies = parsed
+            .dependencies
             .into_iter()
             .map(|(name, dependency)| match dependency {
                 Dependency::Path(path) => (name, Dependency::Path(root.join(path))),
@@ -61,7 +76,18 @@ impl Manifest {
         Ok(Self {
             root: root.to_path_buf(),
             dependencies,
+            ai: parsed.ai,
         })
+    }
+
+    /// The directory containing `gloam.toml`.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Raw `[ai]` entries, in order.
+    pub fn ai(&self) -> &BTreeMap<String, String> {
+        &self.ai
     }
 
     fn package_dir(&self, name: &str) -> PathBuf {
@@ -222,9 +248,21 @@ fn parse_git(body: &str) -> Result<Dependency, &'static str> {
     Ok(Dependency::Git { url, rev })
 }
 
-fn parse(text: &str) -> Result<Vec<(String, Dependency)>, String> {
-    let mut in_dependencies = false;
-    let mut entries: Vec<(String, Dependency)> = Vec::new();
+#[derive(Debug, Default)]
+struct Parsed {
+    dependencies: Vec<(String, Dependency)>,
+    ai: BTreeMap<String, String>,
+}
+
+fn parse(text: &str) -> Result<Parsed, String> {
+    #[derive(PartialEq)]
+    enum Section {
+        None,
+        Dependencies,
+        Ai,
+    }
+    let mut section = Section::None;
+    let mut out = Parsed::default();
     for (index, line) in text.lines().enumerate() {
         // Editors on Windows may start the file with a byte order mark.
         let line = line.trim_start_matches('\u{feff}').trim();
@@ -233,37 +271,70 @@ fn parse(text: &str) -> Result<Vec<(String, Dependency)>, String> {
         }
         let bad = |why: &str| format!("line {}: {why}", index + 1);
         if line.starts_with('[') {
-            if line != "[dependencies]" {
-                return Err(bad("only the [dependencies] section is known"));
-            }
-            in_dependencies = true;
+            section = match line {
+                "[dependencies]" => Section::Dependencies,
+                "[ai]" => Section::Ai,
+                _ => return Err(bad("only the [dependencies] and [ai] sections are known")),
+            };
             continue;
         }
-        if !in_dependencies {
-            return Err(bad("entries belong under [dependencies]"));
-        }
-        let expected = "expected name = \"path\" or name = { git = .., rev = .. }";
-        let (name, value) = line.split_once('=').ok_or_else(|| bad(expected))?;
+        let (name, value) = line.split_once('=').ok_or_else(|| bad("expected name = value"))?;
         let name = name.trim();
         if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
             return Err(bad("a name may only contain letters, digits, '_' and '-'"));
         }
         let value = value.trim();
-        let dependency = if let Some(body) = value.strip_prefix('{') {
-            parse_git(body).map_err(bad)?
-        } else {
-            let (path, tail) = quoted(value).ok_or_else(|| bad(expected))?;
-            if path.is_empty() || !is_comment_or_empty(tail) {
-                return Err(bad(expected));
+        match section {
+            Section::None => return Err(bad("entries belong under [dependencies] or [ai]")),
+            Section::Ai => {
+                const KNOWN: &[&str] = &[
+                    "base_url",
+                    "model",
+                    "api_key_env",
+                    "provider",
+                    "temperature",
+                    "max_tokens",
+                    "timeout_secs",
+                    "retries",
+                    "prompt_version",
+                ];
+                if !KNOWN.contains(&name) {
+                    return Err(bad("unknown [ai] setting (known: base_url, model, api_key_env, provider, temperature, max_tokens, timeout_secs, retries, prompt_version)"));
+                }
+                let raw = match quoted(value) {
+                    Some((text, tail)) if is_comment_or_empty(tail) => text.to_string(),
+                    None if !value.is_empty() && !value.contains(char::is_whitespace) => {
+                        value.split('#').next().unwrap_or_default().trim().to_string()
+                    }
+                    _ => return Err(bad("expected a quoted string or a number")),
+                };
+                if raw.is_empty() {
+                    return Err(bad("a setting cannot be empty"));
+                }
+                if out.ai.contains_key(name) {
+                    return Err(bad("this setting is declared twice"));
+                }
+                out.ai.insert(name.to_string(), raw);
             }
-            Dependency::Path(PathBuf::from(path))
-        };
-        if entries.iter().any(|(existing, _)| existing == name) {
-            return Err(bad("this name is declared twice"));
+            Section::Dependencies => {
+                let expected = "expected name = \"path\" or name = { git = .., rev = .. }";
+                let dependency = if let Some(body) = value.strip_prefix('{') {
+                    parse_git(body).map_err(bad)?
+                } else {
+                    let (path, tail) = quoted(value).ok_or_else(|| bad(expected))?;
+                    if path.is_empty() || !is_comment_or_empty(tail) {
+                        return Err(bad(expected));
+                    }
+                    Dependency::Path(PathBuf::from(path))
+                };
+                if out.dependencies.iter().any(|(existing, _)| existing == name) {
+                    return Err(bad("this name is declared twice"));
+                }
+                out.dependencies.push((name.to_string(), dependency));
+            }
         }
-        entries.push((name.to_string(), dependency));
     }
-    Ok(entries)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -274,7 +345,7 @@ mod tests {
     #[test]
     fn reads_paths_and_packages() {
         let text = "# shared\n[dependencies]\nlogs = \"libs/logs\"  # dir\nkpi = { git = \"https://h/kpi.git\", rev = \"v1.0\" }\n";
-        let entries = parse(text).unwrap();
+        let entries = parse(text).unwrap().dependencies;
         assert_eq!(entries[0], ("logs".to_string(), Dependency::Path(PathBuf::from("libs/logs"))));
         let package = Dependency::Git {
             url: "https://h/kpi.git".to_string(),
@@ -284,9 +355,19 @@ mod tests {
     }
 
     #[test]
+    fn reads_ai_settings() {
+        let text = "[ai]\nbase_url = \"http://127.0.0.1:8000/v1\"\nmodel = \"vesper\"\ntemperature = 0.2\nretries = 3\n";
+        let parsed = parse(text).unwrap();
+        assert_eq!(parsed.ai["base_url"], "http://127.0.0.1:8000/v1");
+        assert_eq!(parsed.ai["temperature"], "0.2");
+        assert_eq!(parsed.ai["retries"], "3");
+        assert!(parse("[ai]\nunknown = \"x\"\n").unwrap_err().contains("unknown [ai] setting"));
+    }
+
+    #[test]
     fn rejects_mistakes_with_the_line() {
         for (text, needle) in [
-            ("[package]\n", "line 1: only the [dependencies]"),
+            ("[package]\n", "line 1: only the [dependencies] and [ai]"),
             ("a = \"x\"\n", "belong under"),
             ("[dependencies]\na = x\n", "line 2: expected"),
             ("[dependencies]\n./a = \"x\"\n", "may only contain"),

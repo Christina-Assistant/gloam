@@ -473,7 +473,7 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
         ExprKind::Unary { op, rhs } => {
             let t = check_expr(rhs, tenv)?;
             match (op, &t) {
-                (UnOp::Neg, Type::Int | Type::Float | Type::Duration | Type::Any) => Ok(t),
+                (UnOp::Neg, Type::Int | Type::Float | Type::Duration | Type::Any | Type::Tensor) => Ok(t),
                 (UnOp::Not, Type::Bool | Type::Any) => Ok(Type::Bool),
                 _ => Err(Error::ty(span, format!("cannot apply '{}' to {t}", op.symbol()))),
             }
@@ -519,6 +519,30 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
 pub fn binary_type(op: BinOp, lt: &Type, rt: &Type, span: Span) -> Result<Type, Error> {
     use Type::*;
     let err = || Error::ty(span, format!("cannot apply '{}' to {lt} and {rt}", op.symbol()));
+    // Tensors: elementwise arithmetic with tensors or scalars; `==` / `!=` compare values.
+    if *lt == Tensor || *rt == Tensor {
+        return match (op, lt, rt) {
+            (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Tensor, Tensor) => Ok(Tensor),
+            (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Tensor, Int | Float)
+            | (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Int | Float, Tensor) => Ok(Tensor),
+            (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Tensor, Any)
+            | (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Any, Tensor) => Ok(Any),
+            (BinOp::Eq | BinOp::Ne, Tensor | Any, Tensor | Any) => Ok(Bool),
+            _ => Err(err()),
+        };
+    }
+    // A datetime moves by durations and compares with other datetimes.
+    if *lt == Datetime || *rt == Datetime {
+        return match (op, lt, rt) {
+            (BinOp::Add, Datetime, Duration) => Ok(Datetime),
+            (BinOp::Add, Datetime | Any, Any) | (BinOp::Add, Any, Datetime) => Ok(Any),
+            (BinOp::Sub, Datetime, Datetime) => Ok(Duration),
+            (BinOp::Sub, Datetime, Duration) => Ok(Datetime),
+            (BinOp::Sub, Datetime | Any, Any) | (BinOp::Sub, Any, Datetime) => Ok(Any),
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, Datetime | Any, Datetime | Any) => Ok(Bool),
+            _ => Err(err()),
+        };
+    }
     // Durations add and compare among themselves and scale by plain ints.
     if *lt == Duration || *rt == Duration {
         return match (op, lt, rt) {
@@ -566,5 +590,9 @@ pub fn binary_type(op: BinOp, lt: &Type, rt: &Type, span: Span) -> Result<Type, 
                 Err(err())
             }
         }
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => match (lt, rt) {
+            (Int, Int) | (Any, Int) | (Int, Any) | (Any, Any) => Ok(Int),
+            _ => Err(err()),
+        },
     }
 }

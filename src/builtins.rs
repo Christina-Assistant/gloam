@@ -36,9 +36,10 @@ use crate::json;
 use crate::pattern;
 use crate::timeline;
 use crate::value::{Key, Native, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::io::Write;
+use std::path::Path;
 
 pub const NATIVES: &[Native] = &[
     Native { name: "print", f: print },
@@ -57,6 +58,34 @@ pub const NATIVES: &[Native] = &[
     Native { name: "trim", f: trim },
     Native { name: "starts_with", f: starts_with },
     Native { name: "replace", f: replace },
+    Native { name: "ends_with", f: ends_with },
+    Native { name: "upper", f: upper },
+    Native { name: "lower", f: lower },
+    Native { name: "find", f: find },
+    Native { name: "index_of", f: index_of },
+    Native { name: "join", f: join },
+    Native { name: "chars", f: chars },
+    Native { name: "repeat", f: repeat },
+    Native { name: "ord", f: ord },
+    Native { name: "chr", f: chr },
+    Native { name: "slice", f: slice },
+    Native { name: "values", f: values },
+    Native { name: "entries", f: entries },
+    Native { name: "delete", f: delete },
+    Native { name: "concat", f: concat },
+    Native { name: "unique", f: unique },
+    Native { name: "zip", f: zip },
+    Native { name: "enumerate", f: enumerate },
+    Native { name: "abs", f: abs },
+    Native { name: "floor", f: floor },
+    Native { name: "ceil", f: ceil },
+    Native { name: "round", f: round },
+    Native { name: "sqrt", f: sqrt },
+    Native { name: "pow", f: pow },
+    Native { name: "now", f: now },
+    Native { name: "parse_time", f: parse_time },
+    Native { name: "format_time", f: format_time },
+    Native { name: "sleep", f: sleep },
     Native { name: "sum", f: sum },
     Native { name: "avg", f: avg },
     Native { name: "min", f: min },
@@ -69,6 +98,7 @@ pub const NATIVES: &[Native] = &[
     Native { name: "map", f: from_prelude },
     Native { name: "filter", f: from_prelude },
     Native { name: "reduce", f: from_prelude },
+    Native { name: "sort_by", f: from_prelude },
     Native { name: "fail", f: fail },
     Native { name: "write_file", f: write_file },
     Native { name: "append_file", f: append_file },
@@ -76,6 +106,55 @@ pub const NATIVES: &[Native] = &[
     Native { name: "from_json", f: from_json },
     Native { name: "@match", f: match_line },
     Native { name: "@timeline", f: expect_timeline },
+    Native { name: "__ai_ask", f: crate::ai::builtin_ask },
+    Native { name: "__ai_classify", f: crate::ai::builtin_classify },
+    Native { name: "__ai_extract", f: crate::ai::builtin_extract },
+    Native { name: "__ai_judge", f: crate::ai::builtin_judge },
+    Native { name: "__ai_vote", f: crate::ai::builtin_vote },
+    Native { name: "exec", f: exec_command },
+    Native { name: "env", f: env_var },
+    Native { name: "exists", f: path_exists },
+    Native { name: "mkdir", f: make_dir },
+    Native { name: "read_text", f: read_text },
+    Native { name: "read_csv", f: read_csv },
+    Native { name: "read_jsonl", f: read_jsonl },
+    Native { name: "write_jsonl", f: write_jsonl },
+    Native { name: "__train_start", f: crate::train::builtin_start },
+    Native { name: "__train_exec", f: crate::train::builtin_exec },
+    Native { name: "__train_metric", f: crate::train::builtin_metric },
+    Native { name: "__train_finish", f: crate::train::builtin_finish },
+    Native { name: "__train_runs", f: crate::train::builtin_runs },
+    Native { name: "__train_fit", f: crate::train::builtin_fit },
+    Native { name: "__train_models", f: crate::train::builtin_models },
+    Native { name: "__train_model", f: crate::train::builtin_model },
+    Native { name: "__train_params", f: crate::train::builtin_params },
+    Native { name: "__train_predict", f: crate::train::builtin_predict },
+    Native { name: "__nn_tensor", f: crate::nn::builtin_tensor },
+    Native { name: "__nn_zeros", f: crate::nn::builtin_zeros },
+    Native { name: "__nn_ones", f: crate::nn::builtin_ones },
+    Native { name: "__nn_shape", f: crate::nn::builtin_shape },
+    Native { name: "__nn_item", f: crate::nn::builtin_item },
+    Native { name: "__nn_tolist", f: crate::nn::builtin_tolist },
+    Native { name: "__nn_matmul", f: crate::nn::builtin_matmul },
+    Native { name: "__nn_transpose", f: crate::nn::builtin_transpose },
+    Native { name: "__nn_relu", f: crate::nn::builtin_relu },
+    Native { name: "__nn_tanh", f: crate::nn::builtin_tanh },
+    Native { name: "__nn_softmax", f: crate::nn::builtin_softmax },
+    Native { name: "__nn_cross_entropy", f: crate::nn::builtin_cross_entropy },
+    Native { name: "__nn_linear", f: crate::nn::builtin_linear },
+    Native { name: "__nn_sequential", f: crate::nn::builtin_sequential },
+    Native { name: "__nn_forward", f: crate::nn::builtin_forward },
+    Native { name: "__nn_params", f: crate::nn::builtin_params },
+    Native { name: "__nn_grad", f: crate::nn::builtin_grad },
+    Native { name: "__nn_sgd", f: crate::nn::builtin_sgd },
+    Native { name: "__nn_adamw", f: crate::nn::builtin_adamw },
+    Native { name: "__nn_step", f: crate::nn::builtin_step },
+    Native { name: "__nn_accuracy", f: crate::nn::builtin_accuracy },
+    Native { name: "__nn_seed", f: crate::nn::builtin_seed },
+    Native { name: "__nn_table", f: crate::nn::builtin_table },
+    Native { name: "__nn_select", f: crate::nn::builtin_select },
+    Native { name: "__nn_randperm", f: crate::nn::builtin_randperm },
+    Native { name: "__nn_save", f: crate::nn::builtin_save },
 ];
 
 /// Built-ins written in Gloam. It is not type checked; `check_call` types its functions.
@@ -83,11 +162,55 @@ pub const PRELUDE: &str = "
 fn map(xs, f) { let out = []; for x in xs { out.push(f(x)); } return out; }
 fn filter(xs, f) { let out = []; for x in xs { if f(x) { out.push(x); } } return out; }
 fn reduce(xs, total, f) { for x in xs { total = f(total, x); } return total; }
+fn sort_by(xs, cmp) {
+    let n = len(xs);
+    if n <= 1 { return xs; }
+    let mid = n / 2;
+    let left = sort_by(slice(xs, 0, mid), cmp);
+    let right = sort_by(slice(xs, mid, n), cmp);
+    let out = [];
+    let i = 0;
+    let j = 0;
+    while i < len(left) && j < len(right) {
+        if cmp(left[i], right[j]) <= 0 { out.push(left[i]); i += 1; }
+        else { out.push(right[j]); j += 1; }
+    }
+    while i < len(left) { out.push(left[i]); i += 1; }
+    while j < len(right) { out.push(right[j]); j += 1; }
+    return out;
+}
 ";
 
 thread_local! {
     static CAPTURE: RefCell<Option<String>> = const { RefCell::new(None) };
     static ARGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static SANDBOX: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sandbox mode (`gloam --sandbox`, `gloam do`): file writes are refused and reads
+/// must stay under the current directory.
+pub fn set_sandbox(on: bool) {
+    SANDBOX.with(|s| s.set(on));
+}
+
+pub fn sandbox_enabled() -> bool {
+    SANDBOX.with(Cell::get)
+}
+
+fn check_read_path(path: &str) -> Result<(), String> {
+    if !sandbox_enabled() {
+        return Ok(());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot find the current directory: {e}"))?;
+    let cwd = cwd.canonicalize().map_err(|e| format!("cannot resolve current directory: {e}"))?;
+    let target = Path::new(path)
+        .canonicalize()
+        .map_err(|e| format!("sandbox: cannot read '{path}': {e}"))?;
+    if target.starts_with(&cwd) {
+        Ok(())
+    } else {
+        Err(format!("sandbox: reading '{path}' outside the working directory is not allowed"))
+    }
 }
 
 /// What `args()` returns to scripts run on the current thread.
@@ -237,6 +360,7 @@ fn read_lines(args: &[Value]) -> Result<Value, String> {
     arity("read_lines", args, 1)?;
     match &args[0] {
         Value::Str(path) => {
+            check_read_path(path)?;
             // Logs often contain stray bytes, so invalid UTF-8 is replaced, not rejected.
             let bytes = std::fs::read(&**path).map_err(|e| format!("cannot read {path}: {e}"))?;
             let text = String::from_utf8_lossy(&bytes);
@@ -398,6 +522,7 @@ fn avg(args: &[Value]) -> Result<Value, String> {
 fn expect_timeline(args: &[Value]) -> Result<Value, String> {
     let lines: Vec<String> = match args.first() {
         Some(Value::Str(path)) => {
+            check_read_path(path)?;
             let bytes = std::fs::read(&**path).map_err(|e| format!("cannot read {path}: {e}"))?;
             String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect()
         }
@@ -419,6 +544,598 @@ fn expect_timeline(args: &[Value]) -> Result<Value, String> {
         .map_err(|problem| format!("timeline: {problem}"))
 }
 
+fn ends_with(args: &[Value]) -> Result<Value, String> {
+    arity("ends_with", args, 2)?;
+    let (s, suffix) = (text("ends_with", &args[0])?, text("ends_with", &args[1])?);
+    Ok(Value::Bool(s.ends_with(suffix)))
+}
+
+fn upper(args: &[Value]) -> Result<Value, String> {
+    arity("upper", args, 1)?;
+    Ok(Value::str(&text("upper", &args[0])?.to_uppercase()))
+}
+
+fn lower(args: &[Value]) -> Result<Value, String> {
+    arity("lower", args, 1)?;
+    Ok(Value::str(&text("lower", &args[0])?.to_lowercase()))
+}
+
+/// Character index of `needle` in `haystack`, or -1.
+fn find(args: &[Value]) -> Result<Value, String> {
+    arity("find", args, 2)?;
+    let (haystack, needle) = (text("find", &args[0])?, text("find", &args[1])?);
+    let index = match haystack.find(needle) {
+        Some(byte) => haystack[..byte].chars().count() as i64,
+        None => -1,
+    };
+    Ok(Value::Int(index))
+}
+
+fn index_of(args: &[Value]) -> Result<Value, String> {
+    find(args)
+}
+
+fn join(args: &[Value]) -> Result<Value, String> {
+    arity("join", args, 2)?;
+    let sep = text("join", &args[1])?;
+    let Value::List(items) = &args[0] else {
+        return Err(wrong("join", "a list of str", &args[0]));
+    };
+    let mut parts = Vec::new();
+    for item in items.borrow().iter() {
+        match item {
+            Value::Str(s) => parts.push(s.to_string()),
+            other => return Err(wrong("join", "a list of str", other)),
+        }
+    }
+    Ok(Value::str(&parts.join(sep)))
+}
+
+fn chars(args: &[Value]) -> Result<Value, String> {
+    arity("chars", args, 1)?;
+    let s = text("chars", &args[0])?;
+    Ok(Value::new_list(s.chars().map(|c| Value::str(&c.to_string())).collect()))
+}
+
+fn repeat(args: &[Value]) -> Result<Value, String> {
+    arity("repeat", args, 2)?;
+    let s = text("repeat", &args[0])?;
+    let Value::Int(n) = args[1] else {
+        return Err(wrong("repeat", "an int", &args[1]));
+    };
+    if n < 0 {
+        return Err("repeat() count must not be negative".to_string());
+    }
+    let n = usize::try_from(n).map_err(|_| "repeat() count too large".to_string())?;
+    Ok(Value::str(&s.repeat(n)))
+}
+
+fn ord(args: &[Value]) -> Result<Value, String> {
+    arity("ord", args, 1)?;
+    let s = text("ord", &args[0])?;
+    match s.chars().next() {
+        Some(c) => Ok(Value::Int(c as i64)),
+        None => Err("ord() of an empty string".to_string()),
+    }
+}
+
+fn chr(args: &[Value]) -> Result<Value, String> {
+    arity("chr", args, 1)?;
+    let Value::Int(n) = args[0] else {
+        return Err(wrong("chr", "an int", &args[0]));
+    };
+    u32::try_from(n)
+        .ok()
+        .and_then(char::from_u32)
+        .map(|c| Value::str(&c.to_string()))
+        .ok_or_else(|| format!("chr(): {n} is not a Unicode code point"))
+}
+
+/// Resolve Python-style slice bounds against `len`.
+fn slice_bounds(start: i64, end: i64, len: usize) -> (usize, usize) {
+    let clamp = |i: i64| {
+        let i = if i < 0 { i.saturating_add(len as i64) } else { i };
+        i.clamp(0, len as i64) as usize
+    };
+    let (a, b) = (clamp(start), clamp(end));
+    (a, b.max(a))
+}
+
+/// `slice(xs, start, end)`, also written `xs[start..end]`. Negative bounds count
+/// from the end; out-of-range bounds are clamped.
+fn slice(args: &[Value]) -> Result<Value, String> {
+    arity("slice", args, 3)?;
+    let (Value::Int(start), Value::Int(end)) = (&args[1], &args[2]) else {
+        return Err("slice() bounds must be int".to_string());
+    };
+    match &args[0] {
+        Value::List(l) => {
+            let items = l.borrow();
+            let (a, b) = slice_bounds(*start, *end, items.len());
+            Ok(Value::new_list(items[a..b].to_vec()))
+        }
+        Value::Str(s) => {
+            let char_len = s.chars().count();
+            let (a, b) = slice_bounds(*start, *end, char_len);
+            let part: String = s.chars().skip(a).take(b - a).collect();
+            Ok(Value::str(&part))
+        }
+        other => Err(wrong("slice", "a list or str", other)),
+    }
+}
+
+fn values(args: &[Value]) -> Result<Value, String> {
+    arity("values", args, 1)?;
+    match &args[0] {
+        Value::Map(m) => Ok(Value::new_list(m.borrow().values().cloned().collect())),
+        other => Err(wrong("values", "a map", other)),
+    }
+}
+
+fn entries(args: &[Value]) -> Result<Value, String> {
+    arity("entries", args, 1)?;
+    match &args[0] {
+        Value::Map(m) => Ok(Value::new_list(
+            m.borrow()
+                .iter()
+                .map(|(k, v)| Value::new_list(vec![k.to_value(), v.clone()]))
+                .collect(),
+        )),
+        other => Err(wrong("entries", "a map", other)),
+    }
+}
+
+/// Remove a key from a map; returns whether it was present.
+fn delete(args: &[Value]) -> Result<Value, String> {
+    arity("delete", args, 2)?;
+    match &args[0] {
+        Value::Map(m) => {
+            let key = Key::from_value(&args[1]).map_err(|msg| format!("delete(): {msg}"))?;
+            let removed = m.borrow_mut().remove(&key).is_some();
+            Ok(Value::Bool(removed))
+        }
+        other => Err(wrong("delete", "a map", other)),
+    }
+}
+
+fn concat(args: &[Value]) -> Result<Value, String> {
+    arity("concat", args, 2)?;
+    match (&args[0], &args[1]) {
+        (Value::List(a), Value::List(b)) => {
+            let mut items = a.borrow().clone();
+            items.extend(b.borrow().iter().cloned());
+            Ok(Value::new_list(items))
+        }
+        (Value::Str(a), Value::Str(b)) => {
+            let mut s = String::with_capacity(a.len() + b.len());
+            s.push_str(a);
+            s.push_str(b);
+            Ok(Value::str(&s))
+        }
+        (a, b) => Err(format!(
+            "concat() expects two lists or two strs, got {} and {}",
+            a.type_name(),
+            b.type_name()
+        )),
+    }
+}
+
+fn unique(args: &[Value]) -> Result<Value, String> {
+    let items = list_arg("unique", args)?;
+    let mut out: Vec<Value> = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    Ok(Value::new_list(out))
+}
+
+fn lists_of<'a>(name: &str, args: &'a [Value]) -> Result<(Vec<Value>, Vec<Value>), String> {
+    arity(name, args, 2)?;
+    let (Value::List(a), Value::List(b)) = (&args[0], &args[1]) else {
+        return Err(wrong(name, "two lists", &args[0]));
+    };
+    Ok((a.borrow().clone(), b.borrow().clone()))
+}
+
+fn zip(args: &[Value]) -> Result<Value, String> {
+    let (a, b) = lists_of("zip", args)?;
+    let pairs = a
+        .into_iter()
+        .zip(b)
+        .map(|(x, y)| Value::new_list(vec![x, y]))
+        .collect();
+    Ok(Value::new_list(pairs))
+}
+
+fn enumerate(args: &[Value]) -> Result<Value, String> {
+    let items = list_arg("enumerate", args)?;
+    let pairs = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| Value::new_list(vec![Value::Int(i as i64), x]))
+        .collect();
+    Ok(Value::new_list(pairs))
+}
+
+fn abs(args: &[Value]) -> Result<Value, String> {
+    arity("abs", args, 1)?;
+    match &args[0] {
+        Value::Int(n) => n.checked_abs().map(Value::Int).ok_or_else(|| "integer overflow".to_string()),
+        Value::Float(x) => Ok(Value::Float(x.abs())),
+        other => Err(wrong("abs", "int or float", other)),
+    }
+}
+
+fn float_arg(name: &str, args: &[Value]) -> Result<f64, String> {
+    match &args[0] {
+        Value::Float(x) => Ok(*x),
+        Value::Int(n) => Ok(*n as f64),
+        other => Err(wrong(name, "a number", other)),
+    }
+}
+
+fn to_int_result(name: &str, x: f64) -> Result<Value, String> {
+    if x.is_finite() && x >= i64::MIN as f64 && x < -(i64::MIN as f64) {
+        Ok(Value::Int(x as i64))
+    } else {
+        Err(format!("{name}(): result {x} is out of int range"))
+    }
+}
+
+fn floor(args: &[Value]) -> Result<Value, String> {
+    arity("floor", args, 1)?;
+    match &args[0] {
+        Value::Int(n) => Ok(Value::Int(*n)),
+        _ => to_int_result("floor", float_arg("floor", args)?.floor()),
+    }
+}
+
+fn ceil(args: &[Value]) -> Result<Value, String> {
+    arity("ceil", args, 1)?;
+    match &args[0] {
+        Value::Int(n) => Ok(Value::Int(*n)),
+        _ => to_int_result("ceil", float_arg("ceil", args)?.ceil()),
+    }
+}
+
+fn round(args: &[Value]) -> Result<Value, String> {
+    arity("round", args, 1)?;
+    match &args[0] {
+        Value::Int(n) => Ok(Value::Int(*n)),
+        _ => to_int_result("round", float_arg("round", args)?.round()),
+    }
+}
+
+fn sqrt(args: &[Value]) -> Result<Value, String> {
+    arity("sqrt", args, 1)?;
+    let x = float_arg("sqrt", args)?;
+    if x < 0.0 {
+        return Err("sqrt() of a negative number".to_string());
+    }
+    Ok(Value::Float(x.sqrt()))
+}
+
+fn pow(args: &[Value]) -> Result<Value, String> {
+    arity("pow", args, 2)?;
+    let (base, exp) = (float_arg("pow", args)?, float_arg("pow", &args[1..])?);
+    Ok(Value::Float(base.powf(exp)))
+}
+
+fn epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Current time as a `datetime` (milliseconds since the Unix epoch, UTC).
+fn now(args: &[Value]) -> Result<Value, String> {
+    arity("now", args, 0)?;
+    Ok(Value::Int(epoch_ms()))
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        _ => 28,
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// The inverse of [`days_from_civil`]: (year, month, day).
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Parse `YYYY-MM-DD`, optionally followed by ` HH:MM[:SS[.fff]]`, with an optional
+/// trailing `Z`. The result is UTC milliseconds since the Unix epoch.
+fn parse_datetime(input: &str) -> Result<i64, String> {
+    let bad = || format!("cannot parse time {input:?} (expected YYYY-MM-DD[ HH:MM[:SS]])");
+    let text = input.trim();
+    let text = text.strip_suffix('Z').unwrap_or(text);
+    let (date_part, time_part) = match text.split_once(|c| c == ' ' || c == 'T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (text, None),
+    };
+    let date: Vec<&str> = date_part.split('-').collect();
+    if date.len() != 3 || date[0].len() != 4 || date[1].is_empty() || date[2].is_empty() {
+        return Err(bad());
+    }
+    let y: i64 = date[0].parse().map_err(|_| bad())?;
+    let m: i64 = date[1].parse().map_err(|_| bad())?;
+    let d: i64 = date[2].parse().map_err(|_| bad())?;
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+        return Err(bad());
+    }
+    let (mut h, mut mi, mut sec, mut frac_ms) = (0i64, 0i64, 0i64, 0i64);
+    if let Some(t) = time_part {
+        let (clock, frac) = match t.split_once('.') {
+            Some((c, f)) => (c, Some(f)),
+            None => (t, None),
+        };
+        let parts: Vec<&str> = clock.split(':').collect();
+        if !(2..=3).contains(&parts.len()) {
+            return Err(bad());
+        }
+        h = parts[0].parse().map_err(|_| bad())?;
+        mi = parts[1].parse().map_err(|_| bad())?;
+        if parts.len() == 3 {
+            sec = parts[2].parse().map_err(|_| bad())?;
+        }
+        if !(0..24).contains(&h) || !(0..60).contains(&mi) || !(0..60).contains(&sec) {
+            return Err(bad());
+        }
+        if let Some(f) = frac {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad());
+            }
+            let digits: String = f.chars().chain(std::iter::repeat('0')).take(3).collect();
+            frac_ms = digits.parse().map_err(|_| bad())?;
+        }
+    }
+    let days = days_from_civil(y, m, d);
+    let secs = days
+        .checked_mul(86_400)
+        .and_then(|s| s.checked_add(h * 3600 + mi * 60 + sec))
+        .ok_or_else(bad)?;
+    secs.checked_mul(1000)
+        .and_then(|ms| ms.checked_add(frac_ms))
+        .ok_or_else(bad)
+}
+
+fn parse_time(args: &[Value]) -> Result<Value, String> {
+    arity("parse_time", args, 1)?;
+    parse_datetime(text("parse_time", &args[0])?).map(Value::Int)
+}
+
+/// `format_time(dt, "%Y-%m-%d %H:%M:%S")`; also `%F`, `%T`, `%%`.
+fn format_time(args: &[Value]) -> Result<Value, String> {
+    arity("format_time", args, 2)?;
+    let Value::Int(ms) = args[0] else {
+        return Err(wrong("format_time", "a datetime", &args[0]));
+    };
+    let fmt = text("format_time", &args[1])?;
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let (y, mo, d) = civil_from_days(days);
+    let h = rem / 3_600_000;
+    let mi = (rem / 60_000) % 60;
+    let s = (rem / 1000) % 60;
+    let date = format!("{y:04}-{mo:02}-{d:02}");
+    let clock = format!("{h:02}:{mi:02}:{s:02}");
+    let mut out = String::new();
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&format!("{y:04}")),
+            Some('m') => out.push_str(&format!("{mo:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('H') => out.push_str(&format!("{h:02}")),
+            Some('M') => out.push_str(&format!("{mi:02}")),
+            Some('S') => out.push_str(&format!("{s:02}")),
+            Some('F') => out.push_str(&date),
+            Some('T') => out.push_str(&clock),
+            Some('%') => out.push('%'),
+            Some(other) => return Err(format!("format_time(): unknown format code '%{other}'")),
+            None => return Err("format_time(): format ends with '%'".to_string()),
+        }
+    }
+    Ok(Value::str(&out))
+}
+
+fn sleep(args: &[Value]) -> Result<Value, String> {
+    arity("sleep", args, 1)?;
+    let Value::Int(ms) = args[0] else {
+        return Err(wrong("sleep", "a duration", &args[0]));
+    };
+    if ms < 0 {
+        return Err("sleep() duration must not be negative".to_string());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    Ok(Value::Nil)
+}
+
+fn exec_command(args: &[Value]) -> Result<Value, String> {
+    crate::train::builtin_exec_plain(args)
+}
+
+fn env_var(args: &[Value]) -> Result<Value, String> {
+    arity("env", args, 1)?;
+    let name = text("env", &args[0])?;
+    match std::env::var(name) {
+        Ok(value) => Ok(Value::str(&value)),
+        Err(_) => Ok(Value::Nil),
+    }
+}
+
+fn path_exists(args: &[Value]) -> Result<Value, String> {
+    arity("exists", args, 1)?;
+    let path = text("exists", &args[0])?;
+    Ok(Value::Bool(Path::new(path).exists()))
+}
+
+fn make_dir(args: &[Value]) -> Result<Value, String> {
+    arity("mkdir", args, 1)?;
+    if sandbox_enabled() {
+        return Err("sandbox: creating directories is disabled".to_string());
+    }
+    let path = text("mkdir", &args[0])?;
+    std::fs::create_dir_all(path).map_err(|e| format!("cannot create {path}: {e}"))?;
+    Ok(Value::Nil)
+}
+
+fn read_text(args: &[Value]) -> Result<Value, String> {
+    arity("read_text", args, 1)?;
+    let path = text("read_text", &args[0])?;
+    check_read_path(path)?;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    Ok(Value::str(&String::from_utf8_lossy(&bytes)))
+}
+
+/// Split CSV text into rows of fields. Supports quoted fields (with `""` escapes
+/// and embedded commas/newlines) and both LF and CRLF line endings.
+fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => in_quotes = true,
+            ',' => {
+                row.push(std::mem::take(&mut field));
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                if !(row.len() == 1 && row[0].is_empty()) {
+                    rows.push(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+            }
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                if !(row.len() == 1 && row[0].is_empty()) {
+                    rows.push(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+            }
+            other => field.push(other),
+        }
+    }
+    if in_quotes {
+        return Err("unterminated quoted field in CSV".to_string());
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// `read_csv(path)` → list of maps keyed by the header row. Cells are strings.
+fn read_csv(args: &[Value]) -> Result<Value, String> {
+    arity("read_csv", args, 1)?;
+    let path = text("read_csv", &args[0])?;
+    check_read_path(path)?;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut records = parse_csv_records(&text)?.into_iter();
+    let Some(header) = records.next() else {
+        return Ok(Value::new_list(Vec::new()));
+    };
+    let mut out = Vec::new();
+    for row in records {
+        let mut map = std::collections::BTreeMap::new();
+        for (i, name) in header.iter().enumerate() {
+            let value = row.get(i).cloned().unwrap_or_default();
+            map.insert(Key::Str(name.as_str().into()), Value::str(&value));
+        }
+        out.push(Value::new_map(map));
+    }
+    Ok(Value::new_list(out))
+}
+
+fn read_jsonl(args: &[Value]) -> Result<Value, String> {
+    arity("read_jsonl", args, 1)?;
+    let path = text("read_jsonl", &args[0])?;
+    check_read_path(path)?;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut items = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value = json::decode(line).map_err(|e| format!("{path}:{}: {e}", i + 1))?;
+        items.push(value);
+    }
+    Ok(Value::new_list(items))
+}
+
+fn write_jsonl(args: &[Value]) -> Result<Value, String> {
+    arity("write_jsonl", args, 2)?;
+    if sandbox_enabled() {
+        return Err("sandbox: writing files is disabled".to_string());
+    }
+    let path = text("write_jsonl", &args[0])?;
+    let Value::List(items) = &args[1] else {
+        return Err(wrong("write_jsonl", "a list of values", &args[1]));
+    };
+    let mut out = String::new();
+    for item in items.borrow().iter() {
+        out.push_str(&json::encode(item)?);
+        out.push('\n');
+    }
+    std::fs::write(path, out).map_err(|e| format!("cannot write {path}: {e}"))?;
+    Ok(Value::Nil)
+}
+
 fn from_prelude(_: &[Value]) -> Result<Value, String> {
     Err("this function is defined by the prelude".to_string())
 }
@@ -430,6 +1147,9 @@ fn fail(args: &[Value]) -> Result<Value, String> {
 
 fn write_file(args: &[Value]) -> Result<Value, String> {
     arity("write_file", args, 2)?;
+    if sandbox_enabled() {
+        return Err("sandbox: writing files is disabled".to_string());
+    }
     let (path, content) = (text("write_file", &args[0])?, text("write_file", &args[1])?);
     std::fs::write(path, content).map_err(|e| format!("cannot write {path}: {e}"))?;
     Ok(Value::Nil)
@@ -437,6 +1157,9 @@ fn write_file(args: &[Value]) -> Result<Value, String> {
 
 fn append_file(args: &[Value]) -> Result<Value, String> {
     arity("append_file", args, 2)?;
+    if sandbox_enabled() {
+        return Err("sandbox: writing files is disabled".to_string());
+    }
     let (path, content) = (text("append_file", &args[0])?, text("append_file", &args[1])?);
     std::fs::OpenOptions::new()
         .create(true)
@@ -677,6 +1400,345 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
             Type::Str | Type::Any => Ok(Type::Any),
             other => Err(Error::ty(args[0].1, format!("match expects a str, got {other}"))),
         },
+        "ends_with" => {
+            arity(2)?;
+            string(0)?;
+            string(1)?;
+            Ok(Type::Bool)
+        }
+        "upper" | "lower" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Str)
+        }
+        "find" | "index_of" => {
+            arity(2)?;
+            string(0)?;
+            string(1)?;
+            Ok(Type::Int)
+        }
+        "join" => {
+            arity(2)?;
+            match &args[0].0 {
+                Type::List(t) if matches!(**t, Type::Str | Type::Any) => {}
+                Type::Any => {}
+                _ => return Err(bad(0, "a list of str")),
+            }
+            string(1)?;
+            Ok(Type::Str)
+        }
+        "chars" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::List(Box::new(Type::Str)))
+        }
+        "repeat" => {
+            arity(2)?;
+            string(0)?;
+            match &args[1].0 {
+                Type::Int | Type::Any => Ok(Type::Str),
+                _ => Err(bad(1, "int")),
+            }
+        }
+        "ord" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Int)
+        }
+        "chr" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::Int | Type::Any => Ok(Type::Str),
+                _ => Err(bad(0, "int")),
+            }
+        }
+        "slice" => {
+            arity(3)?;
+            for i in [1, 2] {
+                if !matches!(args[i].0, Type::Int | Type::Any) {
+                    return Err(bad(i, "int"));
+                }
+            }
+            match &args[0].0 {
+                Type::Str => Ok(Type::Str),
+                Type::List(t) => Ok(Type::List(t.clone())),
+                Type::Any => Ok(Type::Any),
+                _ => Err(bad(0, "a list or str")),
+            }
+        }
+        "values" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::Map(_, v) => Ok(Type::List(v.clone())),
+                Type::Any => Ok(Type::List(Box::new(Type::Any))),
+                _ => Err(bad(0, "a map")),
+            }
+        }
+        "entries" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::Map(..) | Type::Any => Ok(Type::List(Box::new(Type::List(Box::new(Type::Any))))),
+                _ => Err(bad(0, "a map")),
+            }
+        }
+        "delete" => {
+            arity(2)?;
+            match (&args[0].0, &args[1].0) {
+                (Type::Map(k, _), x) if k.is_compatible(x) => Ok(Type::Bool),
+                (Type::Map(k, _), _) => Err(bad(1, &k.to_string())),
+                (Type::Any, _) => Ok(Type::Bool),
+                _ => Err(bad(0, "a map")),
+            }
+        }
+        "concat" => {
+            arity(2)?;
+            match (&args[0].0, &args[1].0) {
+                (Type::Str, Type::Str) | (Type::Str, Type::Any) | (Type::Any, Type::Str) => Ok(Type::Str),
+                (Type::List(a), Type::List(b)) if a.is_compatible(b) => {
+                    Ok(Type::List(if **a == Type::Any { b.clone() } else { a.clone() }))
+                }
+                (Type::List(a), Type::Any) | (Type::Any, Type::List(a)) => Ok(Type::List(a.clone())),
+                (Type::Any, Type::Any) => Ok(Type::Any),
+                _ => Err(bad(0, "two lists or two strs")),
+            }
+        }
+        "unique" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::List(t) => Ok(Type::List(t.clone())),
+                Type::Any => Ok(Type::List(Box::new(Type::Any))),
+                _ => Err(bad(0, "a list")),
+            }
+        }
+        "zip" | "enumerate" => {
+            if name == "zip" {
+                arity(2)?;
+                for i in 0..2 {
+                    if !matches!(args[i].0, Type::List(_) | Type::Any) {
+                        return Err(bad(i, "a list"));
+                    }
+                }
+            } else {
+                arity(1)?;
+                if !matches!(args[0].0, Type::List(_) | Type::Any) {
+                    return Err(bad(0, "a list"));
+                }
+            }
+            Ok(Type::List(Box::new(Type::List(Box::new(Type::Any)))))
+        }
+        "sort_by" => {
+            arity(2)?;
+            let item = list_item()?;
+            let ord = callback(1, &[item.clone(), item.clone()])?;
+            if !Type::Int.is_compatible(&ord) {
+                return Err(bad(1, "a comparison function returning int"));
+            }
+            Ok(Type::List(Box::new(item)))
+        }
+        "abs" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::Int | Type::Duration => Ok(args[0].0.clone()),
+                Type::Float => Ok(Type::Float),
+                Type::Any => Ok(Type::Any),
+                _ => Err(bad(0, "int, float or duration")),
+            }
+        }
+        "floor" | "ceil" | "round" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::Float | Type::Int | Type::Any => Ok(Type::Int),
+                _ => Err(bad(0, "a number")),
+            }
+        }
+        "sqrt" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::Float | Type::Int | Type::Any => Ok(Type::Float),
+                _ => Err(bad(0, "a number")),
+            }
+        }
+        "pow" => {
+            arity(2)?;
+            for i in 0..2 {
+                if !matches!(args[i].0, Type::Float | Type::Int | Type::Any) {
+                    return Err(bad(i, "a number"));
+                }
+            }
+            Ok(Type::Float)
+        }
+        "now" => {
+            arity(0)?;
+            Ok(Type::Datetime)
+        }
+        "parse_time" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Datetime)
+        }
+        "format_time" => {
+            arity(2)?;
+            match &args[0].0 {
+                Type::Datetime | Type::Any => {}
+                _ => return Err(bad(0, "a datetime")),
+            }
+            string(1)?;
+            Ok(Type::Str)
+        }
+        "sleep" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::Duration | Type::Any => Ok(Type::Nil),
+                _ => Err(bad(0, "a duration")),
+            }
+        }
+        "__ai_ask" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Str)
+        }
+        "__ai_classify" => {
+            arity(3)?;
+            string(0)?;
+            match &args[1].0 {
+                Type::List(t) if matches!(**t, Type::Str | Type::Any) => {}
+                Type::Any => {}
+                _ => return Err(bad(1, "a list of str labels")),
+            }
+            string(2)?;
+            Ok(Type::Str)
+        }
+        "__ai_extract" => {
+            arity(3)?;
+            string(0)?;
+            string(2)?;
+            Ok(Type::Any)
+        }
+        "__ai_judge" => {
+            arity(2)?;
+            string(0)?;
+            string(1)?;
+            Ok(Type::Bool)
+        }
+        "__ai_vote" => {
+            arity(2)?;
+            string(0)?;
+            match &args[1].0 {
+                Type::Int | Type::Any => Ok(Type::Str),
+                _ => Err(bad(1, "int")),
+            }
+        }
+        "exec" => {
+            arity(2)?;
+            string(0)?;
+            match &args[1].0 {
+                Type::List(t) if matches!(**t, Type::Str | Type::Any) => {}
+                Type::Any => {}
+                _ => return Err(bad(1, "a list of argument strings")),
+            }
+            Ok(Type::Map(Box::new(Type::Str), Box::new(Type::Any)))
+        }
+        "env" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Any)
+        }
+        "exists" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Bool)
+        }
+        "mkdir" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Nil)
+        }
+        "read_text" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Str)
+        }
+        "read_csv" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::List(Box::new(Type::Map(Box::new(Type::Str), Box::new(Type::Str)))))
+        }
+        "read_jsonl" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::List(Box::new(Type::Any)))
+        }
+        "write_jsonl" => {
+            arity(2)?;
+            string(0)?;
+            match &args[1].0 {
+                Type::List(_) | Type::Any => Ok(Type::Nil),
+                _ => Err(bad(1, "a list")),
+            }
+        }
+        "__train_start" => {
+            arity(2)?;
+            string(0)?;
+            Ok(Type::Map(Box::new(Type::Str), Box::new(Type::Any)))
+        }
+        "__train_exec" => {
+            arity(3)?;
+            string(0)?;
+            string(1)?;
+            match &args[2].0 {
+                Type::List(t) if matches!(**t, Type::Str | Type::Any) => {}
+                Type::Any => {}
+                _ => return Err(bad(2, "a list of argument strings")),
+            }
+            Ok(Type::Map(Box::new(Type::Str), Box::new(Type::Any)))
+        }
+        "__train_metric" => {
+            arity(4)?;
+            string(0)?;
+            string(2)?;
+            Ok(Type::Nil)
+        }
+        "__train_finish" => {
+            arity(2)?;
+            string(0)?;
+            Ok(Type::Nil)
+        }
+        "__train_runs" => {
+            arity(0)?;
+            Ok(Type::List(Box::new(Type::Any)))
+        }
+        "__train_fit" => {
+            arity(3)?;
+            string(0)?;
+            match &args[1].0 {
+                Type::List(_) | Type::Any => {}
+                _ => return Err(bad(1, "a list of row maps")),
+            }
+            Ok(Type::Map(Box::new(Type::Str), Box::new(Type::Any)))
+        }
+        "__train_models" => {
+            arity(0)?;
+            Ok(Type::List(Box::new(Type::Any)))
+        }
+        "__train_model" => {
+            arity(1)?;
+            string(0)?;
+            Ok(Type::Map(Box::new(Type::Str), Box::new(Type::Any)))
+        }
+        "__train_params" => {
+            arity(2)?;
+            string(0)?;
+            match &args[1].0 {
+                Type::Int | Type::Any => {}
+                _ => return Err(bad(1, "int")),
+            }
+            Ok(Type::Map(Box::new(Type::Str), Box::new(Type::Any)))
+        }
+        "__train_predict" => {
+            arity(2)?;
+            string(0)?;
+            Ok(Type::Map(Box::new(Type::Str), Box::new(Type::Any)))
+        }
         _ => Ok(Type::Any),
     }
 }

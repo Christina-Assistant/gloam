@@ -28,8 +28,12 @@ pub enum Type {
     Named(String),
     /// Milliseconds: an `int` at run time that the checker keeps apart from numbers.
     Duration,
+    /// Milliseconds since the Unix epoch (UTC), likewise an `int` at run time.
+    Datetime,
     /// The type of an enum's own name, e.g. `Level` in `Level.Info`.
     EnumNs(String),
+    /// A dense numeric tensor (shape is checked at run time).
+    Tensor,
 }
 
 impl Type {
@@ -74,7 +78,9 @@ impl fmt::Display for Type {
             Type::Builtin(name) => write!(f, "builtin fn {name}"),
             Type::Named(name) => write!(f, "{name}"),
             Type::Duration => write!(f, "duration"),
+            Type::Datetime => write!(f, "datetime"),
             Type::EnumNs(name) => write!(f, "enum {name}"),
+            Type::Tensor => write!(f, "Tensor"),
         }
     }
 }
@@ -109,6 +115,11 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 impl BinOp {
@@ -127,6 +138,11 @@ impl BinOp {
             BinOp::Ge => ">=",
             BinOp::And => "&&",
             BinOp::Or => "||",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
         }
     }
 }

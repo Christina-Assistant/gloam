@@ -94,7 +94,13 @@ impl Json {
             }
             Json::Float(x) => {
                 if x.is_finite() {
+                    // Keep a decimal point so whole floats (`1.0`, `0.0`) do not come back as ints.
+                    let start = out.len();
                     let _ = write!(out, "{x}");
+                    let digits = &out[start..];
+                    if !digits.contains(['.', 'e', 'E']) {
+                        out.push_str(".0");
+                    }
                 } else {
                     out.push_str("null");
                 }

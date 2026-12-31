@@ -1,0 +1,34 @@
+// M0 训练编排示例：把一次训练实验描述成一个值并记录到 runs/<name>/
+// 用法：gloam train run examples/train_recipe.glm
+import "std/train";
+
+let config = {
+    "model": {"hidden": 32, "layers": 2, "dropout": 0.1},
+    "data": {"train": "data/train.csv", "val": "data/val.csv"},
+    "seed": 42,
+    "lr": 0.001,
+    "epochs": 3,
+};
+
+let exp = train.start("iris_mlp", config);
+print("实验目录:", exp["dir"]);
+
+let r = train.exec(exp, "python", ["examples/train_mock.py", exp["config_path"]]);
+if r["code"] != 0 {
+    train.finish(exp, {"exit_code": r["code"], "error": r["stderr"]});
+    let code = r["code"];
+    let err = r["stderr"];
+    fail(f"训练失败 (exit {code}): {err}");
+}
+
+// 从训练日志里解析指标，写进实验的 metrics.jsonl
+for line in read_lines(exp["log_path"]) {
+    match line {
+        "epoch {e: int} loss {loss: float}" => {
+            train.metric(exp, e, "loss", loss);
+        }
+        _ => {}
+    }
+}
+train.finish(exp, {"exit_code": 0});
+print("完成，指标条数:", len(train.metrics(exp)));

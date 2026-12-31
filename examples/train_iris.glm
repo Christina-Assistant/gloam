@@ -1,0 +1,27 @@
+// M1-lite 训练示例：用 gloam 自带的小型 MLP 分类器直接训练模型（不需要 Python）
+// 用法：
+//   gloam train run examples/train_iris.glm
+//   gloam model list
+//   gloam model show iris_mlp
+//   gloam model params iris_mlp --limit 8
+import "std/train";
+
+let rows = read_csv("examples/iris.csv");
+let model = train.fit("iris_mlp", rows, {
+    "label": "species",
+    "features": ["sepal_length", "sepal_width", "petal_length", "petal_width"],
+    "hidden": [16],
+    "epochs": 60,
+    "batch_size": 8,
+    "lr": 0.05,
+    "seed": 42,
+});
+print("model:", model["name"], "architecture:", model["shapes"], "params:", model["total_params"]);
+print("train accuracy:", model["metrics"]["accuracy"]);
+
+let sample = {"sepal_length": "5.0", "sepal_width": "3.4", "petal_length": "1.5", "petal_width": "0.2"};
+let p = train.predict("iris_mlp", sample);
+print("predict:", p["label"], "confidence:", p["confidence"]);
+
+let layer = train.layer_params("iris_mlp", 0)["layers"][0];
+print("layer 0:", layer["inputs"], "->", layer["outputs"], "weights rows:", len(layer["weights"]));

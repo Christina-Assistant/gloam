@@ -37,6 +37,8 @@ pub enum Value {
     Map(MapRef),
     Func(Rc<Closure>),
     Native(Native),
+    /// A dense numeric tensor (see [`crate::tensor`]).
+    Tensor(Rc<crate::tensor::Tensor>),
 }
 
 /// Map key. `BTreeMap` keeps iteration and printing order deterministic.
@@ -99,6 +101,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Map(_) => "map",
             Value::Func(_) | Value::Native(_) => "fn",
+            Value::Tensor(_) => "tensor",
         }
     }
 
@@ -112,13 +115,14 @@ impl Value {
     pub fn conforms(&self, ty: &Type) -> bool {
         match (ty, self) {
             (Type::Any, _) => true,
-            (Type::Int | Type::Duration, Value::Int(_))
+            (Type::Int | Type::Duration | Type::Datetime, Value::Int(_))
             | (Type::Float, Value::Float(_))
             | (Type::Bool, Value::Bool(_))
             | (Type::Str, Value::Str(_))
             | (Type::Nil, Value::Nil)
             | (Type::List(_), Value::List(_))
             | (Type::Map(..), Value::Map(_))
+            | (Type::Tensor, Value::Tensor(_))
             // Struct and enum types exist only in the checker, so this is shallow.
             | (Type::Named(_), Value::Map(_) | Value::Str(_))
             | (Type::EnumNs(_), Value::Map(_)) => true,
@@ -158,6 +162,7 @@ fn eq_depth(a: &Value, b: &Value, depth: usize) -> bool {
         }
         (Value::Func(x), Value::Func(y)) => Rc::ptr_eq(x, y),
         (Value::Native(x), Value::Native(y)) => x.name == y.name,
+        (Value::Tensor(x), Value::Tensor(y)) => Rc::ptr_eq(x, y) || x.same_values(y),
         _ => false,
     }
 }
@@ -213,6 +218,7 @@ fn write_value(f: &mut fmt::Formatter<'_>, v: &Value, depth: usize, quote: bool)
             None => write!(f, "<fn>"),
         },
         Value::Native(n) => write!(f, "<builtin fn {}>", n.name),
+        Value::Tensor(t) => write!(f, "{t}"),
     }
 }
 

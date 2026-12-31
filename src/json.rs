@@ -56,6 +56,7 @@ fn write(value: &Value, out: &mut String, depth: usize) -> Result<(), String> {
             out.push('}');
         }
         Value::Func(_) | Value::Native(_) => return Err("to_json: a function has no JSON form".to_string()),
+        Value::Tensor(_) => return Err("to_json: a tensor has no JSON form (use nn.tolist)".to_string()),
     }
     Ok(())
 }
