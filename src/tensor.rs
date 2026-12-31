@@ -1165,6 +1165,74 @@ pub fn conv2d(
     Ok(make(vec![n, o, oh, ow], data, inputs, Box::new(backward)))
 }
 
+/// Add learned position embeddings `weight [max_len, dim]` to `x [batch, seq, dim]`.
+/// Gradients flow to both `x` and the (shared across batch) position table.
+pub fn add_position(x: &TensorRef, weight: &TensorRef) -> Result<TensorRef, String> {
+    if x.rank() != 3 {
+        return Err(format!(
+            "pos_embed expects input [batch, seq, dim], got {}",
+            fmt_shape(&x.shape)
+        ));
+    }
+    if weight.rank() != 2 {
+        return Err(format!(
+            "pos_embed weights must be 2D [max_len, dim], got {}",
+            fmt_shape(&weight.shape)
+        ));
+    }
+    let (b, t, d) = (x.shape[0], x.shape[1], x.shape[2]);
+    let (max_len, wd) = (weight.shape[0], weight.shape[1]);
+    if wd != d {
+        return Err(format!(
+            "pos_embed: input dim {d} does not match position table dim {wd}"
+        ));
+    }
+    if t > max_len {
+        return Err(format!(
+            "pos_embed: sequence length {t} exceeds max_len {max_len}"
+        ));
+    }
+    let xv = x.values();
+    let wv = weight.values();
+    let mut data = vec![0.0; b * t * d];
+    for bi in 0..b {
+        for ti in 0..t {
+            for di in 0..d {
+                let idx = (bi * t + ti) * d + di;
+                data[idx] = xv[idx] + wv[ti * d + di];
+            }
+        }
+    }
+    let x_req = x.requires_grad;
+    let w_req = weight.requires_grad;
+    let mut inputs = Vec::new();
+    if x_req {
+        inputs.push(Rc::clone(x));
+    }
+    if w_req {
+        inputs.push(Rc::clone(weight));
+    }
+    let backward = move |g: &[f64]| {
+        let mut out = Vec::new();
+        if x_req {
+            out.push(g.to_vec());
+        }
+        if w_req {
+            let mut gw = vec![0.0; max_len * d];
+            for bi in 0..b {
+                for ti in 0..t {
+                    for di in 0..d {
+                        gw[ti * d + di] += g[(bi * t + ti) * d + di];
+                    }
+                }
+            }
+            out.push(gw);
+        }
+        out
+    };
+    Ok(make(x.shape.clone(), data, inputs, Box::new(backward)))
+}
+
 // ---------------------------------------------------------------- deterministic RNG
 
 /// SplitMix64, shared by parameter initialisation and `nn.randperm`.

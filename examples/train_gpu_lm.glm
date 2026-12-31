@@ -1,0 +1,38 @@
+import "std/nn";
+import "std/gpu";
+
+let texts = ["hello world ", "hello gloam ", "gloam world ", "hello hello gloam "];
+let tok = nn.bpe(texts, 40);
+let seq = nn.encode(tok, "hello gloam hello world ");
+let vocab = len(tok["itos"]);
+let n = len(seq);
+let x = gpu.from_list([slice(seq, 0, n - 1)]);
+let y = gpu.from_list(slice(seq, 1, n));
+gpu.set_seed(42);
+let net = gpu.net([
+    gpu.embed(vocab, 16),
+    gpu.pos_embed(32, 16),
+    gpu.block(16, 2, 32, true),
+    "flat_tokens",
+    gpu.dense(16, vocab),
+]);
+let params = gpu.trainable(net);
+print("params:", len(params), "vocab:", vocab);
+let opt = gpu.opt_adamw(params, 0.02, 0.0001);
+gpu.set_clip(opt, 1.0);
+let first = gpu.value(gpu.loss(gpu.fwd(net, x), y));
+for epoch in 0..80 {
+    let logits = gpu.fwd(net, x);
+    let l = gpu.loss(logits, y);
+    gpu.update(opt, l);
+    if epoch == 40 {
+        gpu.set_lr(opt, 0.005);
+    }
+}
+let last_l = gpu.loss(gpu.fwd(net, x), y);
+print(f"loss: {first:.4f} -> {gpu.value(last_l):.4f}", gpu.dims(gpu.fwd(net, x)));
+let prompt = gpu.from_list([slice(seq, 0, 3)]);
+let out = gpu.generate(net, prompt, 10, 0.0, 0);
+print("greedy:", nn.decode(tok, out));
+let out2 = gpu.generate(net, prompt, 10, 0.8, 5);
+print("sample:", nn.decode(tok, out2));

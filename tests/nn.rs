@@ -423,3 +423,66 @@ nn.encode(tok, "z");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown character"));
 }
+
+#[test]
+fn bpe_tokenizer_pos_embed_and_cpu_language_model_generation() {
+    let dir = temp_dir("lm");
+    let script = r#"
+import "std/nn";
+let texts = ["hello world ", "hello gloam ", "gloam world "];
+let tok = nn.bpe(texts, 40);
+let ids = nn.encode(tok, "hello gloam");
+print(nn.decode(tok, ids), len(tok["merges"]) > 0);
+let saved = nn.save_tokenizer("lm_tok", tok);
+let tok2 = nn.load_tokenizer("lm_tok");
+print(nn.decode(tok2, nn.encode(tok2, "gloam world")));
+
+let seq = nn.encode(tok, "hello gloam hello world ");
+let vocab = len(tok["itos"]);
+let n = len(seq);
+let x = nn.tensor([slice(seq, 0, n - 1)]);
+let y = nn.tensor(slice(seq, 1, n));
+nn.seed(1);
+let net = nn.sequential([
+    nn.embedding(vocab, 8),
+    nn.pos_embed(32, 8),
+    nn.transformer_block(8, 2, 16, true),
+    "flat_tokens",
+    nn.linear(8, vocab),
+]);
+let params = nn.params(net);
+print(len(params), nn.shape(nn.forward(net, x)));
+let opt = nn.adamw(params, 0.03, 0.0001);
+let before = nn.item(nn.cross_entropy(nn.forward(net, x), y));
+for i in 0..60 {
+    let l = nn.cross_entropy(nn.forward(net, x), y);
+    nn.step(opt, nn.grad(l, params));
+}
+let after = nn.item(nn.cross_entropy(nn.forward(net, x), y));
+print(after < before, nn.logits_shape_marker_placeholder);
+"#;
+    // Replace the placeholder line with a generation check (kept separate for clarity).
+    let script = script.replace("nn.logits_shape_marker_placeholder", "len(nn.generate(net, nn.tensor([slice(seq, 0, 2)]), 4, 0.0, 0)) == 6");
+    std::fs::write(dir.join("lm.glm"), script).unwrap();
+    let run = |extra: &[&str]| {
+        let output = Command::new(gloam())
+            .args(extra)
+            .arg("lm.glm")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        stdout
+    };
+    let vm = run(&[]);
+    let tree = run(&["--tree"]);
+    assert_eq!(vm, tree, "backends must agree on CPU LM training");
+    let lines: Vec<&str> = vm.lines().collect();
+    assert_eq!(lines.len(), 4, "{vm}");
+    assert_eq!(lines[0], "hello gloam true");
+    assert_eq!(lines[1], "gloam world");
+    assert!(lines[2].starts_with("16 [") || lines[2].ends_with(", 26]"), "{vm}");
+    assert_eq!(lines[3], "true true");
+}

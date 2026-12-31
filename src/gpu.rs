@@ -781,6 +781,41 @@ impl GpuTensor {
         self.inner.broadcast_mul(&keep).map_err(cerr).map(Self::wrap)
     }
 
+    fn pos_embed(&self, weight: &GpuTensor) -> Result<GpuTensor, String> {
+        let dims = self.inner.dims();
+        if dims.len() != 3 {
+            return Err(format!("gpu.fwd: pos_embed expects [batch, seq, dim], got {dims:?}"));
+        }
+        let wdims = weight.inner.dims();
+        if wdims.len() != 2 {
+            return Err(format!("gpu.fwd: pos_embed weights must be 2D, got {wdims:?}"));
+        }
+        let (t, d) = (dims[1], dims[2]);
+        if wdims[1] != d {
+            return Err(format!("gpu.fwd: pos_embed dim {d} does not match table dim {}", wdims[1]));
+        }
+        if t > wdims[0] {
+            return Err(format!("gpu.fwd: sequence length {t} exceeds max_len {}", wdims[0]));
+        }
+        let pos = weight.inner.narrow(0, 0, t).map_err(cerr)?;
+        self.inner.broadcast_add(&pos).map_err(cerr).map(Self::wrap)
+    }
+
+    fn flat_tokens(&self) -> Result<GpuTensor, String> {
+        let dims = self.inner.dims();
+        if dims.len() < 3 {
+            return Err(format!("gpu.fwd: flat_tokens expects rank >= 3, got {dims:?}"));
+        }
+        let rows = dims[0] * dims[1];
+        let rest: usize = dims[2..].iter().product();
+        self.inner
+            .contiguous()
+            .map_err(cerr)?
+            .reshape((rows, rest))
+            .map_err(cerr)
+            .map(Self::wrap)
+    }
+
     fn clone_wrap(t: &GpuTensor) -> GpuTensor {
         Self::wrap(t.inner.clone())
     }
@@ -849,6 +884,14 @@ impl GpuTensor {
         Err(NO_CUDA.to_owned())
     }
 
+    fn pos_embed(&self, _weight: &GpuTensor) -> Result<GpuTensor, String> {
+        Err(NO_CUDA.to_owned())
+    }
+
+    fn flat_tokens(&self) -> Result<GpuTensor, String> {
+        Err(NO_CUDA.to_owned())
+    }
+
     fn clone_wrap(_t: &GpuTensor) -> GpuTensor {
         GpuTensor { _private: () }
     }
@@ -909,16 +952,40 @@ pub(crate) fn builtin_norm(args: &[Value]) -> Result<Value, String> {
     ]))
 }
 
+/// `gpu.pos_embed(max_len, dim)` → trainable learned position embeddings.
+pub(crate) fn builtin_pos_embed(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("gpu.pos_embed() expects 2 arguments, got {}", args.len()));
+    }
+    let max_len = int_arg("gpu.pos_embed", &args[0], "max_len")?;
+    let dim = int_arg("gpu.pos_embed", &args[1], "dim")?;
+    if max_len <= 0 || dim <= 0 {
+        return Err(format!(
+            "gpu.pos_embed: max_len and dim must be positive, got {max_len} and {dim}"
+        ));
+    }
+    let (max_len, dim) = (max_len as usize, dim as usize);
+    let weight = GpuTensor::from_f64_param(vec![max_len, dim], random_weights(max_len * dim, 0.02))?;
+    Ok(map_of(vec![
+        ("kind", Value::str("pos_embed")),
+        ("max_len", Value::Int(max_len as i64)),
+        ("dim", Value::Int(dim as i64)),
+        ("weight", Value::GpuTensor(Rc::new(weight))),
+    ]))
+}
+
 fn check_gpu_layer(layer: &Value) -> Result<Value, String> {
-    const KINDS: [&str; 12] = [
+    const KINDS: [&str; 14] = [
         "linear",
         "conv2d",
         "embedding",
+        "pos_embed",
         "attention",
         "transformer_block",
         "layer_norm",
         "dropout",
         "flatten",
+        "flat_tokens",
         "relu",
         "tanh",
         "gelu",
@@ -926,7 +993,7 @@ fn check_gpu_layer(layer: &Value) -> Result<Value, String> {
     ];
     match layer {
         Value::Str(name) => match &**name {
-            "relu" | "tanh" | "gelu" | "softmax" | "flatten" => {
+            "relu" | "tanh" | "gelu" | "softmax" | "flatten" | "flat_tokens" => {
                 Ok(map_of(vec![("kind", Value::str(name))]))
             }
             other => Err(format!("gpu.net: unknown activation '{other}'")),
@@ -1003,6 +1070,11 @@ fn apply_gpu_layer(layer: &Value, x: &GpuTensor) -> Result<GpuTensor, String> {
             }
         }
         "flatten" => x.flatten_batch(),
+        "pos_embed" => {
+            let weight = gpu_arg("gpu.fwd", &get_field(layer, "weight").ok_or("gpu.fwd: pos_embed layer has no 'weight'")?)?;
+            x.pos_embed(&weight)
+        }
+        "flat_tokens" => x.flat_tokens(),
         other => Err(format!("gpu.fwd: unknown layer kind '{other}'")),
     }
 }
@@ -1055,13 +1127,8 @@ fn apply_gpu_block(layer: &Value, x: &GpuTensor) -> Result<GpuTensor, String> {
 }
 
 /// `gpu.fwd(model, x)` → forward pass keeping the autograd graph.
-pub(crate) fn builtin_fwd(args: &[Value]) -> Result<Value, String> {
-    if args.len() != 2 {
-        return Err(format!("gpu.fwd() expects 2 arguments, got {}", args.len()));
-    }
-    let model = &args[0];
-    let x = gpu_arg("gpu.fwd", &args[1])?;
-    let mut current = Rc::clone(&x);
+fn forward_gpu_rc(model: &Value, x: &Rc<GpuTensor>) -> Result<Rc<GpuTensor>, String> {
+    let mut current = Rc::clone(x);
     match kind_of("gpu.fwd", model)?.as_str() {
         "sequential" => {
             let Some(Value::List(layers)) = get_field(model, "layers") else {
@@ -1074,7 +1141,106 @@ pub(crate) fn builtin_fwd(args: &[Value]) -> Result<Value, String> {
         }
         _ => current = Rc::new(apply_gpu_layer(model, &current)?),
     }
-    Ok(Value::GpuTensor(current))
+    Ok(current)
+}
+
+pub(crate) fn builtin_fwd(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("gpu.fwd() expects 2 arguments, got {}", args.len()));
+    }
+    let model = &args[0];
+    let x = gpu_arg("gpu.fwd", &args[1])?;
+    Ok(Value::GpuTensor(forward_gpu_rc(model, &x)?))
+}
+
+/// `gpu.generate(model, prompt_ids, max_new, temperature, top_k)` → token ids
+/// (prompt + `max_new` sampled ids). Recomputes the full prefix each step (no KV cache).
+pub(crate) fn builtin_generate(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 5 {
+        return Err(format!(
+            "gpu.generate() expects 5 arguments (model, prompt_ids, max_new, temperature, top_k), got {}",
+            args.len()
+        ));
+    }
+    let model = &args[0];
+    let prompt = gpu_arg("gpu.generate", &args[1])?;
+    let max_new = int_arg("gpu.generate", &args[2], "max_new")?;
+    let temperature = float_arg("gpu.generate", &args[3], "temperature")?;
+    let top_k = int_arg("gpu.generate", &args[4], "top_k")?;
+    if max_new < 0 || top_k < 0 {
+        return Err("gpu.generate: max_new and top_k must be non-negative".to_owned());
+    }
+    let shape = prompt.shape();
+    if !(shape.len() == 1 || (shape.len() == 2 && shape[0] == 1)) {
+        return Err(format!(
+            "gpu.generate: prompt must have shape [seq] or [1, seq], got {shape:?}"
+        ));
+    }
+    let (_, mut ids) = prompt.to_cpu()?;
+    for (i, raw) in ids.iter().enumerate() {
+        if raw.fract() != 0.0 || *raw < 0.0 {
+            return Err(format!("gpu.generate: prompt[{i}] = {raw} is not a token id"));
+        }
+    }
+    if ids.is_empty() {
+        return Err("gpu.generate: prompt is empty".to_owned());
+    }
+    let mut rng = tensor::Rng::new(next_u64());
+    for _ in 0..max_new {
+        let t = ids.len();
+        let input = Rc::new(GpuTensor::from_f64(vec![1, t], ids.clone())?);
+        let out = forward_gpu_rc(model, &input)?;
+        let dims = out.shape();
+        let vocab = match dims.as_slice() {
+            [rows, vocab] if *rows == t => *vocab,
+            other => {
+                return Err(format!(
+                    "gpu.generate: model must output [seq, vocab] (got {other:?} for seq {t}); end the model with flat_tokens + a dense vocabulary projection"
+                ))
+            }
+        };
+        let (_, values) = out.to_cpu()?;
+        let row = &values[(t - 1) * vocab..t * vocab];
+        let next = crate::nn::sample_index(row, temperature, top_k as usize, &mut rng)?;
+        ids.push(next as f64);
+    }
+    Ok(Value::new_list(ids.into_iter().map(|v| Value::Int(v as i64)).collect()))
+}
+
+/// `gpu.set_lr(opt, lr)` → change the learning rate of an optimizer map.
+pub(crate) fn builtin_set_lr(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("gpu.set_lr() expects 2 arguments, got {}", args.len()));
+    }
+    let lr = float_arg("gpu.set_lr", &args[1], "lr")?;
+    if lr < 0.0 {
+        return Err(format!("gpu.set_lr: lr must be non-negative, got {lr}"));
+    }
+    if let Value::Map(map) = &args[0] {
+        map.borrow_mut()
+            .insert(crate::value::Key::Str("lr".into()), Value::Float(lr));
+        Ok(Value::Nil)
+    } else {
+        Err("gpu.set_lr: optimizer must be a map".to_owned())
+    }
+}
+
+/// `gpu.set_clip(opt, max_norm)` → enable global gradient-norm clipping (0 disables).
+pub(crate) fn builtin_set_clip(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("gpu.set_clip() expects 2 arguments, got {}", args.len()));
+    }
+    let max_norm = float_arg("gpu.set_clip", &args[1], "max_norm")?;
+    if max_norm < 0.0 {
+        return Err(format!("gpu.set_clip: max_norm must be non-negative, got {max_norm}"));
+    }
+    if let Value::Map(map) = &args[0] {
+        map.borrow_mut()
+            .insert(crate::value::Key::Str("clip".into()), Value::Float(max_norm));
+        Ok(Value::Nil)
+    } else {
+        Err("gpu.set_clip: optimizer must be a map".to_owned())
+    }
 }
 
 fn collect_trainable(model: &Value, out: &mut Vec<Value>) -> Result<(), String> {
@@ -1139,7 +1305,13 @@ fn collect_trainable(model: &Value, out: &mut Vec<Value>) -> Result<(), String> 
             }
             Ok(())
         }
-        "relu" | "tanh" | "gelu" | "softmax" | "flatten" | "dropout" => Ok(()),
+        "pos_embed" => {
+            let field = get_field(model, "weight").ok_or("gpu.trainable: pos_embed layer has no 'weight'")?;
+            gpu_arg("gpu.trainable", &field)?;
+            out.push(field);
+            Ok(())
+        }
+        "relu" | "tanh" | "gelu" | "softmax" | "flatten" | "flat_tokens" | "dropout" => Ok(()),
         other => Err(format!("gpu.trainable: unknown layer kind '{other}'")),
     }
 }
@@ -1406,16 +1578,42 @@ pub(crate) fn builtin_opt_adamw(args: &[Value]) -> Result<Value, String> {
 #[cfg(feature = "cuda")]
 fn update_with_loss(opt: &Value, loss: &GpuTensor) -> Result<(), String> {
     use candle_core::Var;
-    let grads = loss.inner.backward().map_err(cerr)?;
+    let store = loss.inner.backward().map_err(cerr)?;
     let kind = kind_of("gpu.update", opt)?;
     let params_value = get_field(opt, "params").ok_or("gpu.update: optimizer has no 'params'")?;
     let params = gpu_tensor_list("gpu.update", &params_value)?;
     let lr_value = get_field(opt, "lr").ok_or("gpu.update: optimizer has no 'lr'")?;
     let lr = float_arg("gpu.update", &lr_value, "lr")?;
+    let mut grads: Vec<Option<candle_core::Tensor>> = params
+        .iter()
+        .map(|p| store.get(&p.inner).cloned())
+        .collect();
+    if let Some(Value::Float(clip)) = get_field(opt, "clip") {
+        if clip > 0.0 {
+            let mut sq = 0.0f64;
+            for g in grads.iter().flatten() {
+                let s = g
+                    .sqr()
+                    .and_then(|t| t.sum_all())
+                    .and_then(|t| t.to_scalar::<f32>())
+                    .map_err(cerr)?;
+                sq += s as f64;
+            }
+            let norm = sq.sqrt();
+            if norm > clip && norm > 0.0 {
+                let scale = clip / norm;
+                for slot in grads.iter_mut() {
+                    if let Some(g) = slot.take() {
+                        *slot = Some(g.affine(scale, 0.0).map_err(cerr)?);
+                    }
+                }
+            }
+        }
+    }
     match kind.as_str() {
         "sgd" => {
-            for p in &params {
-                if let Some(g) = grads.get(&p.inner) {
+            for (i, p) in params.iter().enumerate() {
+                if let Some(g) = grads[i].as_ref() {
                     let var = Var::from_tensor(&p.inner).map_err(cerr)?;
                     let step = g.affine(lr, 0.0).map_err(cerr)?;
                     let newp = p.inner.broadcast_sub(&step).map_err(cerr)?;
@@ -1447,7 +1645,7 @@ fn update_with_loss(opt: &Value, loss: &GpuTensor) -> Result<(), String> {
             let mut new_m = Vec::with_capacity(params.len());
             let mut new_v = Vec::with_capacity(params.len());
             for (i, p) in params.iter().enumerate() {
-                let Some(g) = grads.get(&p.inner) else {
+                let Some(g) = grads[i].as_ref() else {
                     new_m.push(Value::GpuTensor(Rc::clone(&m_state[i])));
                     new_v.push(Value::GpuTensor(Rc::clone(&v_state[i])));
                     continue;
@@ -1655,6 +1853,10 @@ fn __std_gpu_self_attention(_gpu: any, d_model: int, heads: int, causal: bool) -
 fn __std_gpu_block(_gpu: any, d_model: int, heads: int, ff: int, causal: bool) -> any => __gpu_block(d_model, heads, ff, causal);
 fn __std_gpu_drop(_gpu: any, p: float) -> any => __gpu_drop(p);
 fn __std_gpu_set_training(_gpu: any, model: any, on: bool) -> any => __gpu_set_training(model, on);
+fn __std_gpu_pos_embed(_gpu: any, max_len: int, dim: int) -> any => __gpu_pos_embed(max_len, dim);
+fn __std_gpu_generate(_gpu: any, model: any, prompt_ids: GpuTensor, max_new: int, temperature: float, top_k: int) -> [int] => __gpu_generate(model, prompt_ids, max_new, temperature, top_k);
+fn __std_gpu_set_lr(_gpu: any, opt: any, lr: float) -> nil => __gpu_set_lr(opt, lr);
+fn __std_gpu_set_clip(_gpu: any, opt: any, max_norm: float) -> nil => __gpu_set_clip(opt, max_norm);
 let gpu = {};
 "#;
 

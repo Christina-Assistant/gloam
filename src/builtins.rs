@@ -112,6 +112,7 @@ pub const NATIVES: &[Native] = &[
     Native { name: "__ai_extract", f: crate::ai::builtin_extract },
     Native { name: "__ai_judge", f: crate::ai::builtin_judge },
     Native { name: "__ai_vote", f: crate::ai::builtin_vote },
+    Native { name: "__ai_chat", f: crate::ai::builtin_chat },
     Native { name: "exec", f: exec_command },
     Native { name: "env", f: env_var },
     Native { name: "exists", f: path_exists },
@@ -157,6 +158,9 @@ pub const NATIVES: &[Native] = &[
     Native { name: "__nn_randperm", f: crate::nn::builtin_randperm },
     Native { name: "__nn_save", f: crate::nn::builtin_save },
     Native { name: "__nn_load", f: crate::nn::builtin_load },
+    Native { name: "__nn_pos_embed", f: crate::nn::builtin_pos_embed },
+    Native { name: "__nn_generate", f: crate::nn::builtin_generate },
+    Native { name: "__nn_bpe", f: crate::nn::builtin_bpe },
     Native { name: "__nn_gelu", f: crate::nn::builtin_gelu },
     Native { name: "__nn_flatten", f: crate::nn::builtin_flatten },
     Native { name: "__nn_layer_norm", f: crate::nn::builtin_layer_norm },
@@ -208,6 +212,10 @@ pub const NATIVES: &[Native] = &[
     Native { name: "__gpu_block", f: crate::gpu::builtin_block },
     Native { name: "__gpu_drop", f: crate::gpu::builtin_drop },
     Native { name: "__gpu_set_training", f: crate::gpu::builtin_set_training },
+    Native { name: "__gpu_pos_embed", f: crate::gpu::builtin_pos_embed },
+    Native { name: "__gpu_generate", f: crate::gpu::builtin_generate },
+    Native { name: "__gpu_set_lr", f: crate::gpu::builtin_set_lr },
+    Native { name: "__gpu_set_clip", f: crate::gpu::builtin_set_clip },
 ];
 
 /// Built-ins written in Gloam. It is not type checked; `check_call` types its functions.
@@ -1893,6 +1901,13 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
             match &args[1].0 {
                 Type::Int | Type::Any => Ok(Type::Str),
                 _ => Err(bad(1, "int")),
+            }
+        }
+        "__ai_chat" => {
+            arity(1)?;
+            match &args[0].0 {
+                Type::List(_) | Type::Any => Ok(Type::Str),
+                _ => Err(bad(0, "a list of {role, content} maps")),
             }
         }
         "exec" => {

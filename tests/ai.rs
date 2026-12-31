@@ -359,3 +359,44 @@ fn sandbox_blocks_writes_and_outside_reads() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("sandbox"));
     assert!(!dir.join("out.txt").exists());
 }
+
+#[test]
+fn chat_multi_turn_and_extract_repair_retry() {
+    let dir = temp_project("chat");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_h = Arc::clone(&calls);
+    let (url, _) = mock_server(move |body| {
+        if body.contains("Schema:") {
+            // The first extract reply is invalid; the second (after repair) is good.
+            let n = calls_h.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                "not json at all".to_owned()
+            } else {
+                r#"{"service":"audio","ms":120}"#.to_owned()
+            }
+        } else if body.contains("\"role\":\"assistant\"") {
+            "follow-up answer".to_owned()
+        } else {
+            "first answer".to_owned()
+        }
+    });
+    write_manifest(&dir, &url);
+    ai::configure(&dir, false).unwrap();
+    let src = r#"
+import "std/ai";
+struct Incident { service: str, ms: int }
+let reply = ai.chat([
+    {"role": "system", "content": "be brief"},
+    {"role": "user", "content": "hello"},
+    {"role": "assistant", "content": "hi"},
+    {"role": "user", "content": "again"},
+]);
+print(reply);
+let inc = ai.extract("audio took 120ms", Incident);
+print(inc.service, inc.ms);
+"#;
+    let out = run_script(&dir, src).unwrap();
+    assert_eq!(out, "follow-up answer\naudio 120\n");
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    ai::reset();
+}

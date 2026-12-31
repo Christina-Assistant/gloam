@@ -13,7 +13,7 @@ use gloam_ai::cache::AiCache;
 use gloam_ai::counterexample::CounterexampleStore;
 use gloam_ai::distill::TraceStore;
 use gloam_ai::growth::GrowthMetrics;
-use gloam_ai::provider::{AiConfig, Provider};
+use gloam_ai::provider::{AiConfig, ChatRequest, Provider};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -154,6 +154,15 @@ pub fn model_name() -> String {
 /// One model call through the record/replay cache. A cache hit costs nothing and
 /// counts as `ai_cache_hits`; a real call counts as `ai_calls` and is recorded.
 pub fn complete(system: Option<&str>, prompt: &str) -> Result<String, String> {
+    complete_inner(system, prompt, Vec::new(), prompt)
+}
+
+fn complete_inner(
+    system: Option<&str>,
+    prompt: &str,
+    messages: Vec<(String, String)>,
+    cache_prompt: &str,
+) -> Result<String, String> {
     ensure_runtime()?;
     RUNTIME.with(|cell| {
         let borrowed = cell.borrow();
@@ -163,7 +172,7 @@ pub fn complete(system: Option<&str>, prompt: &str) -> Result<String, String> {
             &cfg.model,
             &cfg.prompt_version,
             system,
-            prompt,
+            cache_prompt,
             "",
             cfg.temperature,
             cfg.max_tokens,
@@ -177,7 +186,14 @@ pub fn complete(system: Option<&str>, prompt: &str) -> Result<String, String> {
                 "offline mode: no cached AI response for this request (run once online to record it)".to_owned(),
             );
         }
-        let request = cfg.request(system.map(str::to_owned), prompt.to_owned());
+        let request = ChatRequest {
+            model: cfg.model.clone(),
+            system: system.map(str::to_owned),
+            prompt: prompt.to_owned(),
+            messages,
+            temperature: cfg.temperature,
+            max_tokens: cfg.max_tokens,
+        };
         match cfg.provider().complete(&request) {
             Ok(reply) => {
                 bump(&rt.project, |m| m.ai_calls += 1);
@@ -192,6 +208,26 @@ pub fn complete(system: Option<&str>, prompt: &str) -> Result<String, String> {
             }
         }
     })
+}
+
+/// Multi-turn chat: `messages` is a list of `(role, content)` pairs with roles
+/// `system`, `user` or `assistant`.
+pub fn chat(messages: &[(String, String)]) -> Result<String, String> {
+    if messages.is_empty() {
+        return Err("ai.chat: messages must not be empty".to_owned());
+    }
+    for (role, _) in messages {
+        if !matches!(role.as_str(), "system" | "user" | "assistant") {
+            return Err(format!(
+                "ai.chat: unknown role '{role}' (expected system, user or assistant)"
+            ));
+        }
+    }
+    let transcript: String = messages
+        .iter()
+        .map(|(role, content)| format!("{role}:{content}\n"))
+        .collect();
+    complete_inner(None, "", messages.to_vec(), &transcript)
 }
 
 fn value_text<'a>(name: &str, value: &'a Value) -> Result<&'a str, String> {
@@ -334,18 +370,13 @@ fn extract_json_object(reply: &str) -> Result<String, String> {
     Err(format!("ai.extract: unterminated JSON object in model reply: {reply:?}"))
 }
 
-pub fn extract(text: &str, schema: &Value, task: &str) -> Result<Value, String> {
-    let fields = schema_fields(schema)?;
-    let schema_text = schema_json(&fields)?;
-    let system = "You extract structured data. Reply with a single JSON object that matches the schema and nothing else.";
-    let prompt = format!("Schema:\n{schema_text}\n\nText:\n{text}");
-    let reply = complete(Some(system), &prompt)?;
-    let object = extract_json_object(&reply)?;
+fn parse_extract_reply(fields: &[(String, Type)], reply: &str) -> Result<(String, Value), String> {
+    let object = extract_json_object(reply)?;
     let value = json::decode(&object).map_err(|e| format!("ai.extract: model reply is not valid JSON: {e}"))?;
     let Value::Map(entries) = &value else {
         return Err("ai.extract: model reply is not a JSON object".to_owned());
     };
-    for (name, ty) in &fields {
+    for (name, ty) in fields {
         let key = Key::Str(name.as_str().into());
         let Some(field) = entries.borrow().get(&key).cloned() else {
             return Err(format!("ai.extract: model reply is missing field '{name}'"));
@@ -357,8 +388,36 @@ pub fn extract(text: &str, schema: &Value, task: &str) -> Result<Value, String> 
             ));
         }
     }
-    record_trace(task, text, &object);
-    Ok(value)
+    Ok((object, value))
+}
+
+pub fn extract(text: &str, schema: &Value, task: &str) -> Result<Value, String> {
+    let fields = schema_fields(schema)?;
+    let schema_text = schema_json(&fields)?;
+    let system = "You extract structured data. Reply with a single JSON object that matches the schema and nothing else.";
+    let base_prompt = format!("Schema:\n{schema_text}\n\nText:\n{text}");
+    let mut prompt = base_prompt.clone();
+    let mut last_error = String::new();
+    // Up to two repair rounds: validation errors are fed back to the model.
+    for attempt in 0..=2 {
+        let reply = complete(Some(system), &prompt)?;
+        match parse_extract_reply(&fields, &reply) {
+            Ok((object, value)) => {
+                record_trace(task, text, &object);
+                return Ok(value);
+            }
+            Err(error) => {
+                if attempt == 2 {
+                    last_error = error;
+                    break;
+                }
+                prompt = format!(
+                    "{base_prompt}\n\nYour previous reply did not match the schema.\nPrevious reply:\n{reply}\nProblem: {error}\nReply again with only one corrected JSON object and nothing else."
+                );
+            }
+        }
+    }
+    Err(last_error)
 }
 
 pub fn judge(criteria: &str, reply: &str) -> Result<bool, String> {
@@ -454,6 +513,32 @@ pub(crate) fn builtin_vote(args: &[Value]) -> Result<Value, String> {
     vote(prompt, n).map(|s| Value::str(&s))
 }
 
+pub(crate) fn builtin_chat(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("ai.chat() expects 1 argument, got {}", args.len()));
+    }
+    let Value::List(items) = &args[0] else {
+        return Err(format!("ai.chat() expects a list of {{role, content}} maps, got {}", args[0].type_name()));
+    };
+    let mut messages = Vec::new();
+    for (i, item) in items.borrow().iter().enumerate() {
+        let Value::Map(map) = item else {
+            return Err(format!("ai.chat: message {i} must be a map with 'role' and 'content'"));
+        };
+        let borrowed = map.borrow();
+        let role = match borrowed.get(&Key::Str("role".into())) {
+            Some(Value::Str(s)) => s.to_string(),
+            _ => return Err(format!("ai.chat: message {i} needs a string 'role'")),
+        };
+        let content = match borrowed.get(&Key::Str("content".into())) {
+            Some(Value::Str(s)) => s.to_string(),
+            _ => return Err(format!("ai.chat: message {i} needs a string 'content'")),
+        };
+        messages.push((role, content));
+    }
+    chat(&messages).map(|s| Value::str(&s))
+}
+
 /// The `std/ai` module: `import "std/ai";` makes `ai.ask`, `ai.classify`,
 /// `ai.extract`, `ai.judge` and `ai.vote` available. Method syntax `ai.ask(x)` is
 /// sugar for `ask(ai, x)`, so the module defines top-level functions that ignore
@@ -466,6 +551,7 @@ fn __std_ai_extract(_ai: any, text: str, schema: any) -> any => __ai_extract(tex
 fn __std_ai_extract_as(_ai: any, text: str, schema: any, task: str) -> any => __ai_extract(text, schema, task);
 fn __std_ai_judge(_ai: any, criteria: str, reply: str) -> bool => __ai_judge(criteria, reply);
 fn __std_ai_vote(_ai: any, prompt: str, n: int) -> str => __ai_vote(prompt, n);
+fn __std_ai_chat(_ai: any, messages: [any]) -> str => __ai_chat(messages);
 let ai = {};
 "#;
 

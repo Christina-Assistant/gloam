@@ -21,6 +21,9 @@ pub struct ChatRequest {
     pub prompt: String,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u32>,
+    /// Full conversation `(role, content)` pairs. When non-empty this is sent as the
+    /// request `messages` and `system` / `prompt` are ignored.
+    pub messages: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +104,7 @@ impl AiConfig {
             prompt,
             temperature: self.temperature,
             max_tokens: self.max_tokens,
+            messages: Vec::new(),
         }
     }
 }
@@ -173,16 +177,25 @@ impl Provider for VesperProvider {
 /// Build the OpenAI-compatible chat completion payload.
 pub fn chat_payload(request: &ChatRequest) -> String {
     let mut messages = Vec::new();
-    if let Some(system) = &request.system {
+    if !request.messages.is_empty() {
+        for (role, content) in &request.messages {
+            messages.push(Json::object(vec![
+                ("role", Json::str(role)),
+                ("content", Json::str(content)),
+            ]));
+        }
+    } else {
+        if let Some(system) = &request.system {
+            messages.push(Json::object(vec![
+                ("role", Json::str("system")),
+                ("content", Json::str(system)),
+            ]));
+        }
         messages.push(Json::object(vec![
-            ("role", Json::str("system")),
-            ("content", Json::str(system)),
+            ("role", Json::str("user")),
+            ("content", Json::str(&request.prompt)),
         ]));
     }
-    messages.push(Json::object(vec![
-        ("role", Json::str("user")),
-        ("content", Json::str(&request.prompt)),
-    ]));
     let mut entries = vec![
         ("model", Json::str(&request.model)),
         ("messages", Json::Array(messages)),
@@ -217,7 +230,7 @@ fn post_chat(
     timeout: Duration,
     request: &ChatRequest,
 ) -> Result<String, ProviderError> {
-    let (address, path, host_header) = parse_http_url(base_url)?;
+    let (address, path, host_header, is_tls) = parse_url(base_url)?;
     let body = chat_payload(request);
     let mut head = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n",
@@ -228,12 +241,30 @@ fn post_chat(
     }
     head.push_str("\r\n");
 
-    let mut stream =
+    let stream =
         TcpStream::connect(&address).map_err(|e| ProviderError::Io(format!("connect {address}: {e}")))?;
     stream
         .set_read_timeout(Some(timeout))
         .and_then(|_| stream.set_write_timeout(Some(timeout)))
         .map_err(|e| ProviderError::Io(e.to_string()))?;
+    let mut stream = if is_tls {
+        #[cfg(feature = "tls")]
+        {
+            let host_only = host_header.split(':').next().unwrap_or(&host_header).to_owned();
+            let connector = native_tls::TlsConnector::new()
+                .map_err(|e| ProviderError::Io(format!("TLS init: {e}")))?;
+            let tls = connector
+                .connect(&host_only, stream)
+                .map_err(|e| ProviderError::Io(format!("TLS handshake with {host_only}: {e}")))?;
+            Conn::Tls(tls)
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            return Err(ProviderError::UnsupportedScheme(base_url.trim_end_matches('/').to_owned()));
+        }
+    } else {
+        Conn::Plain(stream)
+    };
     stream
         .write_all(head.as_bytes())
         .and_then(|_| stream.write_all(body.as_bytes()))
@@ -276,7 +307,88 @@ fn post_chat(
     extract_content(&body_text)
 }
 
+/// Stream that may be plain TCP or TLS (with the optional `tls` feature).
+enum Conn {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(native_tls::TlsStream<TcpStream>),
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(stream) => stream.read(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(stream) => stream.write(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(stream) => stream.flush(),
+            #[cfg(feature = "tls")]
+            Conn::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+/// Split `http://` or `https://` (with the `tls` feature) into
+/// (connect address, path, Host header, is_tls).
+fn parse_url(base_url: &str) -> Result<(String, String, String, bool), ProviderError> {
+    let url = base_url.trim_end_matches('/');
+    let (rest, is_tls) = if let Some(rest) = url.strip_prefix("http://") {
+        (rest, false)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        (rest, true)
+    } else {
+        return Err(ProviderError::InvalidUrl(base_url.to_owned()));
+    };
+    #[cfg(not(feature = "tls"))]
+    if is_tls {
+        return Err(ProviderError::UnsupportedScheme(url.to_owned()));
+    }
+    let (authority, prefix) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(ProviderError::InvalidUrl(base_url.to_owned()));
+    }
+    let default_port = if is_tls { 443 } else { 80 };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() => {
+            let port: u16 = port
+                .parse()
+                .map_err(|_| ProviderError::InvalidUrl(base_url.to_owned()))?;
+            (host, port)
+        }
+        _ => (authority, default_port),
+    };
+    let host_header = if port == default_port {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok((
+        format!("{host}:{port}"),
+        format!("{prefix}/chat/completions"),
+        host_header,
+        is_tls,
+    ))
+}
+
 /// Split `http://host[:port][/prefix]` into (connect address, path, Host header).
+#[cfg(test)]
 fn parse_http_url(base_url: &str) -> Result<(String, String, String), ProviderError> {
     let url = base_url.trim_end_matches('/');
     if url.starts_with("https://") {
@@ -372,6 +484,7 @@ mod tests {
             prompt: "hi".to_owned(),
             temperature: Some(0.2),
             max_tokens: Some(32),
+            messages: Vec::new(),
         }
     }
 
@@ -446,6 +559,41 @@ mod tests {
             parse_http_url("http://127.0.0.1:8000/v1/").unwrap(),
             ("127.0.0.1:8000".to_owned(), "/v1/chat/completions".to_owned(), "127.0.0.1:8000".to_owned())
         );
+    }
+
+    #[test]
+    fn payload_uses_explicit_messages_when_present() {
+        let mut req = request();
+        req.prompt = "ignored".to_owned();
+        req.messages = vec![
+            ("system".to_owned(), "be brief".to_owned()),
+            ("user".to_owned(), "hello".to_owned()),
+            ("assistant".to_owned(), "hi".to_owned()),
+            ("user".to_owned(), "again".to_owned()),
+        ];
+        let payload = chat_payload(&req);
+        let value = Json::parse(&payload).unwrap();
+        let messages = value.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].get("role").unwrap().as_str(), Some("system"));
+        assert_eq!(messages[1].get("content").unwrap().as_str(), Some("hello"));
+        assert_eq!(messages[2].get("role").unwrap().as_str(), Some("assistant"));
+        assert_eq!(messages[3].get("content").unwrap().as_str(), Some("again"));
+    }
+
+    #[test]
+    fn parses_https_urls_according_to_feature() {
+        let parsed = parse_url("https://api.example.com/v1");
+        #[cfg(feature = "tls")]
+        {
+            let (address, path, host, tls) = parsed.unwrap();
+            assert_eq!(address, "api.example.com:443");
+            assert_eq!(path, "/v1/chat/completions");
+            assert_eq!(host, "api.example.com");
+            assert!(tls);
+        }
+        #[cfg(not(feature = "tls"))]
+        assert!(matches!(parsed, Err(ProviderError::UnsupportedScheme(_))));
     }
 
     #[test]

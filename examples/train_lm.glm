@@ -1,0 +1,37 @@
+// 微型语言模型示例（CPU，默认构建即可运行）：
+// BPE 分词 → embedding + 位置编码 + 因果 Transformer block → 逐 token 交叉熵 → 训练 → 采样续写
+// 完整示例：gloam train run examples/train_lm.glm
+import "std/nn";
+
+let corpus = ["hello world ", "hello gloam ", "gloam world ", "hello hello gloam "];
+let tok = nn.bpe(corpus, 40);
+print("vocab:", len(tok["itos"]), "merges:", len(tok["merges"]));
+
+let seq = nn.encode(tok, "hello gloam hello world ");
+let vocab = len(tok["itos"]);
+let n = len(seq);
+let x = nn.tensor([slice(seq, 0, n - 1)]);   // 输入 token [1, T]
+let y = nn.tensor(slice(seq, 1, n));          // 下一个 token [T]
+
+nn.seed(42);
+let model = nn.sequential([
+    nn.embedding(vocab, 16),
+    nn.pos_embed(32, 16),
+    nn.transformer_block(16, 2, 32, true),
+    "flat_tokens",             // [1, T, 16] -> [T, 16]，每个位置都要预测
+    nn.linear(16, vocab),      // 词表投影：logits [T, vocab]
+]);
+let params = nn.params(model);
+let opt = nn.adamw(params, 0.02, 0.0001);
+
+let first = nn.item(nn.cross_entropy(nn.forward(model, x), y));
+for epoch in 0..80 {
+    let loss = nn.cross_entropy(nn.forward(model, x), y);
+    nn.step(opt, nn.grad(loss, params));
+}
+let last_loss = nn.cross_entropy(nn.forward(model, x), y);
+print(f"loss: {first:.4f} -> {nn.item(last_loss):.4f}  logits: {nn.shape(nn.forward(model, x))}");
+
+let prompt = nn.tensor([slice(seq, 0, 3)]);
+print("greedy:", nn.decode(tok, nn.generate(model, prompt, 10, 0.0, 0)));
+print("sample:", nn.decode(tok, nn.generate(model, prompt, 10, 0.8, 5)));

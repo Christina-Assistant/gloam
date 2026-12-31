@@ -6,4 +6,9 @@ description = "AI growth layer for the Gloam language: verified skill library, p
 license = "MIT OR Apache-2.0"
 
 # Zero dependencies on purpose: the `gloam` binary stays a single self-contained exe.
+[features]
+# Optional HTTPS transport for the provider (uses the OS TLS stack, e.g. SChannel on Windows).
+tls = ["dep:native-tls"]
+
 [dependencies]
+native-tls = { version = "0.2", optional = true }

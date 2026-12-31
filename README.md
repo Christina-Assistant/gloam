@@ -56,7 +56,7 @@ gloam check hello.glm      # 只做类型检查
 | `gloam model params <name>` | 查看权重与偏置（`--layer <i>`、`--limit <n>`、`--json`） |
 | `gloam model export <name> [--out <file>]` | 把存储的模型导出为 safetensors 文件（默认 `.gloam/models/<name>.safetensors`） |
 
-GPU 是可选 Cargo feature：`cargo build --release --features cuda` 构建带 CUDA 的版本（需要 CUDA Toolkit 与可用的 NVIDIA 驱动），默认构建仍为零依赖 CPU 版。
+可选的 Cargo features：`cargo build --release --features cuda` 启用 CUDA（需要 CUDA Toolkit 与可用的 NVIDIA 驱动），`--features tls` 启用 HTTPS（`https://` 的 `base_url`，使用系统 TLS 栈，如 Windows SChannel）；默认构建仍为零依赖 CPU 版。
 | `gloam skills list` | 列出 `.gloam/skills/` 里已保存的技能 |
 | `gloam skills show <name>` / `verify <name>` / `verify --all` / `remove <name>` | 查看元数据 / 校验源码哈希 / 全量校验 / 删除技能 |
 | `gloam skills add <name> <file>` | 先 `gloam check` 再保存人工技能（verified） |
@@ -391,6 +391,7 @@ nn.save("iris_mlp_script", net, {"features": features, "label": "species",
 - **优化器**：`nn.sgd(params, lr)`、`nn.adamw(params, lr, weight_decay)`，`nn.step(opt, grads)` 原地更新参数（参数是共享张量，模型里的权重同步变化）
 - **数据**：`nn.table(rows, features, label)` → `{x, y, classes, samples}`（类别按字母序）、`nn.randperm(n, seed)`、`nn.select(x, y, indices)`
 - **保存与查看**：`nn.save(name, model, meta)` 写入 `.gloam/models/<name>.json`，`meta` 需要 `features`、`label`、`classes`，可选 `loss`/`accuracy`/`val_loss`/`val_accuracy`/`samples`/`activation`；之后 `gloam model show <name>`、`gloam model params <name>` 与 `train.fit` 的模型用法相同
+- **语言模型**：`nn.bpe(texts, vocab_size)` 训练 BPE 分词（配合 `nn.encode`/`nn.decode`/`nn.save_tokenizer` 自动识别 merges）；`nn.pos_embed(max_len, dim)` 可学习位置编码；字符串层 `"flat_tokens"` 把 `[B, T, D]` 展平成 `[B*T, D]`；`nn.generate(model, prompt_ids, max_new, temperature, top_k)` 贪心/温度/top-k 采样续写（模型以 `embedding → pos_embed → transformer_block → "flat_tokens" → linear(D, vocab)` 组成，输出 `[seq, vocab]`）。示例见 `examples/train_lm.glm`
 - **加载调用**：`nn.load(name)` 读回 `.gloam/models/<name>.json`（`nn.save` 和 `train.fit` 两种来源都支持），返回带 `features`/`classes`/`label` 的 sequential 模型，参数仍可求导（可继续训练）；配合 `nn.forward` / `nn.softmax` 做推理
 - **卷积与归一化**：`nn.conv2d(in, out, k)`（NCHW、stride 1、无 padding，输入 `[N, C, H, W]`，权重 `[out, in, k, k]`）、`nn.layer_norm(d)`（最后一维）、`nn.flatten(x)` / 层 `"flatten"`（`[B, ...] -> [B, rest]`）、`nn.gelu(x)` / 层 `"gelu"`
 - **Transformer 组件**：`nn.embedding(vocab, dim)`（输入为整数 id 张量，反向 scatter-add 到词表）、`nn.attention(d_model, heads, causal)`（多头缩放点积自注意力，输入 `[B, T, d_model]`）、`nn.transformer_block(d_model, heads, ff, causal)`（pre-LN 注意力 + 残差 + GELU FFN + 残差）；所有层都可放进 `nn.sequential`，参数自动进入 `nn.params`
@@ -402,7 +403,7 @@ nn.save("iris_mlp_script", net, {"features": features, "label": "species",
   - 传输：`gpu.from_list(嵌套列表)`、`gpu.upload(tensor)`、`gpu.download(g)`（回 CPU `Tensor`）、`gpu.dims(g)`、`gpu.value(g)`（单元素）、`gpu.to_list(g)`
   - 算子：`gpu.mm(a, b)`（2D 矩阵乘）、`gpu.activation(g, "relu"|"tanh"|"gelu"|"softmax")`、`gpu.normalize(x, weight, bias)`（LayerNorm）、`gpu.loss(logits, targets)`（交叉熵，索引或 one-hot）、`gpu.view(g, shape)`、`gpu.t(g)`（2D 转置）
   - 运算符：`+ - * /`（张量间广播或与 int/float 标量）、一元 `-`、`==`/`!=`；类型注解 `let g: GpuTensor = ...`
-  - **GPU 训练**：`gpu.set_seed(n)`；层 `gpu.dense(in, out)`、`gpu.norm(d)`（LayerNorm）、`gpu.conv(in, out, k)`（2D 卷积，NCHW）、`gpu.embed(vocab, dim)`（词嵌入）、`gpu.self_attention(d_model, heads, causal)`（多头自注意力）、`gpu.block(d_model, heads, ff, causal)`（pre-LN Transformer block）、`gpu.drop(p)`（dropout，`gpu.set_training(net, false)` 关闭）；`gpu.net([...])` 还接受 `"relu"`/`"tanh"`/`"gelu"`/`"softmax"`/`"flatten"`；`gpu.fwd(net, x)`（前向并记录计算图）、`gpu.trainable(net)`（全部参数 `GpuTensor`）、`gpu.opt_sgd(params, lr)` / `gpu.opt_adamw(params, lr, wd)`、`gpu.update(opt, loss)`（在 GPU 上反向传播并原地更新参数）、`gpu.score(logits, targets)`（准确率）、`gpu.dataset(rows, features, label)`、`gpu.batch(x, y, indices)`、`gpu.perm(n, seed)`
+  - **GPU 训练**：`gpu.set_seed(n)`；层 `gpu.dense(in, out)`、`gpu.norm(d)`（LayerNorm）、`gpu.conv(in, out, k)`（2D 卷积，NCHW）、`gpu.embed(vocab, dim)`（词嵌入）、`gpu.pos_embed(max_len, dim)`（位置编码）、`gpu.self_attention(d_model, heads, causal)`（多头自注意力）、`gpu.block(d_model, heads, ff, causal)`（pre-LN Transformer block）、`gpu.drop(p)`（dropout，`gpu.set_training(net, false)` 关闭）；`gpu.net([...])` 还接受 `"relu"`/`"tanh"`/`"gelu"`/`"softmax"`/`"flatten"`/`"flat_tokens"`；`gpu.fwd(net, x)`（前向并记录计算图）、`gpu.trainable(net)`（全部参数 `GpuTensor`）、`gpu.opt_sgd(params, lr)` / `gpu.opt_adamw(params, lr, wd)`、`gpu.set_lr(opt, lr)` / `gpu.set_clip(opt, max_norm)`（学习率调度、全局梯度裁剪）、`gpu.update(opt, loss)`（在 GPU 上反向传播并原地更新参数）、`gpu.score(logits, targets)`（准确率）、`gpu.generate(net, prompt_ids, max_new, temperature, top_k)`（自回归采样续写）、`gpu.dataset(rows, features, label)`、`gpu.batch(x, y, indices)`、`gpu.perm(n, seed)`
   - 示例：`examples/gpu_matmul.glm`（算子/推理）、`examples/train_gpu.glm`（MLP 训练，iris 60 轮 loss 1.006→0.012、准确率 100%）、`examples/train_gpu_transformer.glm`（embedding + causal transformer_block + dense，10 步 loss 1.595→0.001）。默认构建中 `gpu.available()` 为 `false`，构造/运算返回“built without CUDA”错误。CUDA 版 exe 约 35MB 且运行时需要 `cudart64_12.dll`（CUDA bin 在 PATH 中），默认 exe 仍约 1.9MB
   - 本机（CUDA 12.2 + VS 2022）可用 `scripts/build_cuda.bat` 编译（已处理 nvcc 与 MSVC 14.43 的兼容性检查）
 - **尚未做**：`std/nn` 层自动路由到 GPU（目前 GPU 训练用 `std/gpu` 的层构造器，CPU 训练用 `std/nn`）、bf16/f16、RoPE/位置编码、LoRA、Muon、BPE tokenizer
@@ -448,7 +449,7 @@ AI 永远是可选效果（`import "std/ai";` 或 `gloam do` 才会用到），�
 
 ```
 [ai]
-base_url = "http://127.0.0.1:8000/v1"   # 默认本地 Vesper；内置传输只支持 http://
+base_url = "http://127.0.0.1:8000/v1"   # 默认本地 Vesper；https:// 需 --features tls 构建
 model = "vesper"
 api_key_env = "VESPER_API_KEY"           # 未设置时回退 GLOAM_AI_API_KEY / OPENAI_API_KEY
 temperature = 0.0
@@ -464,15 +465,21 @@ let label = ai.classify("server crash on boot", ["bug", "question"]);  // -> "bu
 let answer = ai.ask("用一句话解释这段日志");                              // -> str
 let ok = ai.judge("必须提到服务名", "audio 服务启动超时");                // -> bool；失败写入反例库
 let best = ai.vote("这段日志属于哪类故障？", 3);                        // 多数投票
+let reply = ai.chat([                                                  // 多轮对话（system/user/assistant）
+    {"role": "system", "content": "be brief"},
+    {"role": "user", "content": "hello"},
+    {"role": "assistant", "content": "hi"},
+    {"role": "user", "content": "再说一遍"},
+]);
 
 struct Incident { service: str, ms: int }
-let inc = ai.extract("audio took 120ms", Incident);                    // struct 生成 JSON Schema 并校验
+let inc = ai.extract("audio took 120ms", Incident);                    // struct 生成 JSON Schema 并校验；失败自动回喂错误重试 2 轮
 print(inc.service, inc.ms);                                            // audio 120
 ```
 
 现有能力：
 
-- **配置与 Provider**：`[ai]` 配置 + 环境变量回退；OpenAI 兼容 `/chat/completions`；超时与重试；错误区分网络失败与模型返回格式错误
+- **配置与 Provider**：`[ai]` 配置 + 环境变量回退；OpenAI 兼容 `/chat/completions`（支持多轮 `messages`）；超时与重试；错误区分网络失败与模型返回格式错误；可选 `--features tls` 启用 `https://`（使用系统 TLS 栈）
 - **录制/回放缓存**（`.gloam/ai-cache/`）：key 覆盖模型、prompt 版本、system、prompt、输入、temperature、max_tokens；`--offline` 只读缓存回放
 - **技能库**（`.gloam/skills/`）：`<name>.glm` + `<name>.json`（签名、能力清单、状态 `draft`/`verified`/`reviewed`、溯源）；`import "skills/<name>.glm"` 可直接当模块复用；`add`/`promote`/`distill`/`do --save` 都会先跑 `gloam check`，源码漂移会被拒绝提升
 - **溯源**：记录模型、prompt 版本、生成时间、源码指纹（FNV-1a）、来源 `ai`/`human`/`learned`
@@ -486,7 +493,7 @@ print(inc.service, inc.ms);                                            // audio 
 ## 限制
 
 - 普通脚本可用 `exec(cmd, args)` 运行系统命令（`--sandbox` 与 `gloam do` 下禁用）；`adb` 等外部工具需自行安装
-- 普通脚本不能发起网络请求；只有 AI 模块（`std/ai`、`gloam do`）会访问 `http://` 模型服务（不支持 HTTPS，需本地代理），`gloam fetch` 使用系统 git
+- 普通脚本不能发起网络请求；只有 AI 模块（`std/ai`、`gloam do`）会访问模型服务：`http://` 默认可用，`https://` 需要 `cargo build --release --features tls`（默认零依赖构建仍只支持 http），`gloam fetch` 使用系统 git
 - `int` 与 `float` 不会隐式互转，需显式 `to_int` / `to_float`
 - 没有继承或对象方法；`struct` 是构造器，`enum` 是常量集合
 - `match` 只匹配字符串行，不能匹配任意值

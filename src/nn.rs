@@ -576,8 +576,31 @@ pub(crate) fn builtin_eval(args: &[Value]) -> Result<Value, String> {
     Ok(args[0].clone())
 }
 
+/// `nn.pos_embed(max_len, dim)` → learned position embedding table added to
+/// `[batch, seq, dim]` inputs (used by language models).
+pub(crate) fn builtin_pos_embed(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.pos_embed() expects 2 arguments, got {}", args.len()));
+    }
+    let max_len = int_arg("nn.pos_embed", &args[0], "max_len")?;
+    let dim = int_arg("nn.pos_embed", &args[1], "dim")?;
+    if max_len <= 0 || dim <= 0 {
+        return Err(format!(
+            "nn.pos_embed: max_len and dim must be positive, got {max_len} and {dim}"
+        ));
+    }
+    let (max_len, dim) = (max_len as usize, dim as usize);
+    let weight = tensor::param(vec![max_len, dim], random_weights(max_len * dim, 0.02))?;
+    Ok(map_of(vec![
+        ("kind", Value::str("pos_embed")),
+        ("max_len", Value::Int(max_len as i64)),
+        ("dim", Value::Int(dim as i64)),
+        ("weight", Value::Tensor(weight)),
+    ]))
+}
+
 fn check_layer(layer: &Value) -> Result<Value, String> {
-    const KINDS: [&str; 12] = [
+    const KINDS: [&str; 14] = [
         "linear",
         "conv2d",
         "relu",
@@ -585,15 +608,17 @@ fn check_layer(layer: &Value) -> Result<Value, String> {
         "gelu",
         "softmax",
         "flatten",
+        "flat_tokens",
         "dropout",
         "layer_norm",
         "embedding",
+        "pos_embed",
         "attention",
         "transformer_block",
     ];
     match layer {
         Value::Str(name) => match &**name {
-            "relu" | "tanh" | "gelu" | "softmax" | "flatten" => {
+            "relu" | "tanh" | "gelu" | "softmax" | "flatten" | "flat_tokens" => {
                 Ok(map_of(vec![("kind", Value::str(name))]))
             }
             other => Err(format!(
@@ -799,20 +824,29 @@ fn apply_layer(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
             let weight = tensor_field("nn.forward", layer, "weight")?;
             tensor::embedding(&weight, x)
         }
+        "pos_embed" => {
+            let weight = tensor_field("nn.forward", layer, "weight")?;
+            tensor::add_position(x, &weight)
+        }
+        "flat_tokens" => {
+            if x.rank() < 3 {
+                return Err(format!(
+                    "nn.forward: flat_tokens expects rank >= 3, got {}",
+                    tensor::fmt_shape(&x.shape)
+                ));
+            }
+            let rows = x.shape[0] * x.shape[1];
+            let rest: usize = x.shape[2..].iter().product();
+            tensor::reshape(x, vec![rows, rest])
+        }
         "attention" => apply_attention(layer, x),
         "transformer_block" => apply_transformer_block(layer, x),
         other => Err(format!("nn.forward: unknown layer kind '{other}'")),
     }
 }
 
-/// `nn.forward(model, x)` → the model output tensor.
-pub(crate) fn builtin_forward(args: &[Value]) -> Result<Value, String> {
-    if args.len() != 2 {
-        return Err(format!("nn.forward() expects 2 arguments, got {}", args.len()));
-    }
-    let x = tensor_arg("nn.forward", &args[1])?;
-    let model = &args[0];
-    let mut current = Rc::clone(&x);
+fn forward_tensor(model: &Value, x: &TensorRef) -> Result<TensorRef, String> {
+    let mut current = Rc::clone(x);
     match kind_of("nn.forward", model)?.as_str() {
         "sequential" => {
             let Some(Value::List(layers)) = get_field(model, "layers") else {
@@ -825,7 +859,124 @@ pub(crate) fn builtin_forward(args: &[Value]) -> Result<Value, String> {
         }
         _ => current = apply_layer(model, &current)?,
     }
-    Ok(Value::Tensor(current))
+    Ok(current)
+}
+
+/// `nn.forward(model, x)` → the model output tensor.
+pub(crate) fn builtin_forward(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.forward() expects 2 arguments, got {}", args.len()));
+    }
+    let x = tensor_arg("nn.forward", &args[1])?;
+    Ok(Value::Tensor(forward_tensor(&args[0], &x)?))
+}
+
+/// Sample one index from a logit row with temperature / top-k.
+pub(crate) fn sample_index(
+    row: &[f64],
+    temperature: f64,
+    top_k: usize,
+    rng: &mut tensor::Rng,
+) -> Result<usize, String> {
+    if row.is_empty() {
+        return Err("cannot sample from an empty distribution".to_owned());
+    }
+    if temperature < 0.0 || !temperature.is_finite() {
+        return Err(format!("temperature must be non-negative, got {temperature}"));
+    }
+    if temperature == 0.0 {
+        let mut best = 0;
+        for (i, value) in row.iter().enumerate() {
+            if *value > row[best] {
+                best = i;
+            }
+        }
+        return Ok(best);
+    }
+    let scaled: Vec<f64> = row.iter().map(|v| v / temperature).collect();
+    let mut eligible: Vec<usize> = (0..row.len()).collect();
+    if top_k > 0 && top_k < row.len() {
+        eligible.sort_by(|&a, &b| {
+            scaled[b]
+                .partial_cmp(&scaled[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        eligible.truncate(top_k);
+    }
+    let max = eligible
+        .iter()
+        .map(|&i| scaled[i])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = eligible.iter().map(|&i| (scaled[i] - max).exp()).collect();
+    let sum: f64 = weights.iter().sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return Ok(eligible[0]);
+    }
+    let mut r = rng.next_f64() * sum;
+    for (idx, &w) in weights.iter().enumerate() {
+        if r < w {
+            return Ok(eligible[idx]);
+        }
+        r -= w;
+    }
+    Ok(*eligible.last().expect("eligible is not empty"))
+}
+
+/// `nn.generate(model, prompt_ids, max_new, temperature, top_k)` → token ids
+/// (prompt followed by `max_new` sampled ids). The model must produce `[seq, vocab]`
+/// logits (embedding → pos_embed → blocks → "flat_tokens" → linear).
+pub(crate) fn builtin_generate(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 5 {
+        return Err(format!(
+            "nn.generate() expects 5 arguments (model, prompt_ids, max_new, temperature, top_k), got {}",
+            args.len()
+        ));
+    }
+    let model = &args[0];
+    let prompt = tensor_arg("nn.generate", &args[1])?;
+    let max_new = int_arg("nn.generate", &args[2], "max_new")?;
+    let temperature = float_arg("nn.generate", &args[3], "temperature")?;
+    let top_k = int_arg("nn.generate", &args[4], "top_k")?;
+    if max_new < 0 || top_k < 0 {
+        return Err("nn.generate: max_new and top_k must be non-negative".to_owned());
+    }
+    let shape = prompt.shape.clone();
+    if !(shape.len() == 1 || (shape.len() == 2 && shape[0] == 1)) {
+        return Err(format!(
+            "nn.generate: prompt must have shape [seq] or [1, seq], got {}",
+            tensor::fmt_shape(&shape)
+        ));
+    }
+    let mut ids: Vec<f64> = prompt.values();
+    for (i, raw) in ids.iter().enumerate() {
+        if raw.fract() != 0.0 || *raw < 0.0 {
+            return Err(format!("nn.generate: prompt[{i}] = {raw} is not a token id"));
+        }
+    }
+    if ids.is_empty() {
+        return Err("nn.generate: prompt is empty".to_owned());
+    }
+    let mut rng = tensor::Rng::new(next_u64());
+    for _ in 0..max_new {
+        let t = ids.len();
+        let input = tensor::constant(vec![1, t], ids.clone())?;
+        let out = forward_tensor(model, &input)?;
+        let out_shape = out.shape.clone();
+        let vocab = match out_shape.as_slice() {
+            [rows, v] if *rows == t => *v,
+            other => {
+                return Err(format!(
+                    "nn.generate: model must output [seq, vocab] (got {} for seq {t}); end the model with flat_tokens + a dense vocabulary projection",
+                    tensor::fmt_shape(other)
+                ))
+            }
+        };
+        let values = out.values();
+        let row = &values[(t - 1) * vocab..t * vocab];
+        let next = sample_index(row, temperature, top_k as usize, &mut rng)?;
+        ids.push(next as f64);
+    }
+    Ok(Value::new_list(ids.iter().map(|v| Value::Int(*v as i64)).collect()))
 }
 
 fn collect_params(model: &Value, out: &mut Vec<Value>) -> Result<(), String> {
@@ -878,7 +1029,13 @@ fn collect_params(model: &Value, out: &mut Vec<Value>) -> Result<(), String> {
             }
             Ok(())
         }
-        "relu" | "tanh" | "gelu" | "softmax" | "flatten" | "dropout" => Ok(()),
+        "pos_embed" => {
+            let field = get_field(model, "weight").ok_or("nn.params: pos_embed layer has no 'weight'")?;
+            let weight = tensor_arg("nn.params", &field)?;
+            out.push(Value::Tensor(weight));
+            Ok(())
+        }
+        "relu" | "tanh" | "gelu" | "softmax" | "flatten" | "flat_tokens" | "dropout" => Ok(()),
         other => Err(format!("nn.params: unknown layer kind '{other}'")),
     }
 }
@@ -1459,16 +1616,144 @@ fn tokenizer_itos(caller: &str, tok: &Value) -> Result<Vec<String>, String> {
     }
 }
 
-fn tokenizer_from_itos(itos: Vec<String>) -> Value {
+fn tokenizer_from_itos(itos: Vec<String>, merges: Option<Vec<(u32, u32)>>) -> Value {
     let mut stoi = BTreeMap::new();
     for (i, token) in itos.iter().enumerate() {
         stoi.insert(Key::Str(token.as_str().into()), Value::Int(i as i64));
     }
-    map_of(vec![
+    let mut entries = vec![
         ("kind", Value::str("tokenizer")),
         ("itos", Value::new_list(itos.iter().map(|t| Value::str(t)).collect())),
         ("stoi", Value::new_map(stoi)),
-    ])
+    ];
+    if let Some(merges) = merges {
+        let pairs: Vec<Value> = merges
+            .iter()
+            .map(|(a, b)| {
+                Value::new_list(vec![Value::Int(*a as i64), Value::Int(*b as i64)])
+            })
+            .collect();
+        entries.push(("merges", Value::new_list(pairs)));
+    }
+    map_of(entries)
+}
+
+/// Read the optional BPE merge list from a tokenizer map.
+fn tokenizer_merges(caller: &str, tok: &Value) -> Result<Option<Vec<(u32, u32)>>, String> {
+    match get_field(tok, "merges") {
+        None | Some(Value::Nil) => Ok(None),
+        Some(Value::List(items)) => {
+            let mut merges = Vec::new();
+            for item in items.borrow().iter() {
+                let Value::List(pair) = item else {
+                    return Err(format!("{caller}: 'merges' must be a list of [a, b] pairs"));
+                };
+                let pair = pair.borrow();
+                if pair.len() != 2 {
+                    return Err(format!("{caller}: each merge must be a pair [a, b]"));
+                }
+                let (Value::Int(a), Value::Int(b)) = (&pair[0], &pair[1]) else {
+                    return Err(format!("{caller}: merge ids must be ints"));
+                };
+                merges.push((*a as u32, *b as u32));
+            }
+            Ok(Some(merges))
+        }
+        Some(other) => Err(format!(
+            "{caller}: 'merges' must be a list, got {}",
+            other.type_name()
+        )),
+    }
+}
+
+fn tokenizer_itos_count(caller: &str, tok: &Value) -> Result<usize, String> {
+    Ok(tokenizer_itos(caller, tok)?.len())
+}
+
+/// `nn.bpe(texts, vocab_size)` → character-level BPE tokenizer trained on `texts`
+/// (deterministic greedy merges; use with `nn.encode` / `nn.decode`).
+pub(crate) fn builtin_bpe(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.bpe() expects 2 arguments (texts, vocab_size), got {}", args.len()));
+    }
+    let Value::List(texts) = &args[0] else {
+        return Err(format!(
+            "nn.bpe: expected a list of strings, got {}",
+            args[0].type_name()
+        ));
+    };
+    let target = int_arg("nn.bpe", &args[1], "vocab_size")?;
+    if target < 2 {
+        return Err(format!("nn.bpe: vocab_size must be at least 2, got {target}"));
+    }
+    let target = target as usize;
+    let mut chars: BTreeSet<char> = BTreeSet::new();
+    let mut corpus: Vec<String> = Vec::new();
+    for item in texts.borrow().iter() {
+        match item {
+            Value::Str(s) => {
+                chars.extend(s.chars());
+                corpus.push(s.to_string());
+            }
+            other => {
+                return Err(format!("nn.bpe: expected strings, got {}", other.type_name()))
+            }
+        }
+    }
+    if chars.is_empty() {
+        return Err("nn.bpe: the corpus has no characters".to_owned());
+    }
+    if target <= chars.len() {
+        return Err(format!(
+            "nn.bpe: vocab_size {target} must be larger than the alphabet size {}",
+            chars.len()
+        ));
+    }
+    let mut itos: Vec<String> = chars.iter().map(|c| c.to_string()).collect();
+    let char_to_id: BTreeMap<char, u32> = chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (*c, i as u32))
+        .collect();
+    let mut sequences: Vec<Vec<u32>> = corpus
+        .iter()
+        .map(|text| text.chars().map(|c| char_to_id[&c]).collect())
+        .collect();
+    let mut merges: Vec<(u32, u32)> = Vec::new();
+    while itos.len() < target {
+        let mut counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+        for seq in &sequences {
+            for w in seq.windows(2) {
+                *counts.entry((w[0], w[1])).or_default() += 1;
+            }
+        }
+        let best = counts
+            .iter()
+            .max_by(|x, y| x.1.cmp(y.1).then_with(|| y.0.cmp(x.0)))
+            .map(|((a, b), count)| ((*a, *b), *count));
+        let Some(((a, b), count)) = best else { break };
+        if count < 2 {
+            break;
+        }
+        let new_id = itos.len() as u32;
+        itos.push(format!("{}{}", itos[a as usize], itos[b as usize]));
+        merges.push((a, b));
+        for seq in &mut sequences {
+            let mut out = Vec::with_capacity(seq.len());
+            let mut i = 0;
+            while i < seq.len() {
+                if i + 1 < seq.len() && seq[i] == a && seq[i + 1] == b {
+                    out.push(new_id);
+                    i += 2;
+                } else {
+                    out.push(seq[i]);
+                    i += 1;
+                }
+            }
+            *seq = out;
+        }
+    }
+    Ok(tokenizer_from_itos(itos, Some(merges)))
 }
 
 /// `nn.tokenizer(texts)` → character-level tokenizer (sorted vocabulary).
@@ -1497,7 +1782,10 @@ pub(crate) fn builtin_tokenizer(args: &[Value]) -> Result<Value, String> {
     if chars.is_empty() {
         return Err("nn.tokenizer: the corpus has no characters".to_owned());
     }
-    Ok(tokenizer_from_itos(chars.into_iter().map(|c| c.to_string()).collect()))
+    Ok(tokenizer_from_itos(
+        chars.into_iter().map(|c| c.to_string()).collect(),
+        None,
+    ))
 }
 
 /// `nn.encode(tokenizer, text)` → list of token ids.
@@ -1511,19 +1799,53 @@ pub(crate) fn builtin_encode(args: &[Value]) -> Result<Value, String> {
     let Some(Value::Map(stoi)) = get_field(&args[0], "stoi") else {
         return Err("nn.encode: expected a tokenizer map with 'stoi'".to_owned());
     };
-    let table = stoi.borrow();
-    let mut ids = Vec::new();
-    for ch in text.chars() {
-        let text_ch = ch.to_string();
-        let Some(Value::Int(id)) = table.get(&Key::Str(text_ch.as_str().into())) else {
-            return Err(format!(
-                "nn.encode: unknown character {:?} (not in the tokenizer vocabulary)",
-                text_ch
-            ));
-        };
-        ids.push(Value::Int(*id));
+    let mut ids: Vec<u32> = Vec::new();
+    {
+        let table = stoi.borrow();
+        for ch in text.chars() {
+            let text_ch = ch.to_string();
+            let Some(Value::Int(id)) = table.get(&Key::Str(text_ch.as_str().into())) else {
+                return Err(format!(
+                    "nn.encode: unknown character {:?} (not in the tokenizer vocabulary)",
+                    text_ch
+                ));
+            };
+            ids.push(*id as u32);
+        }
     }
-    Ok(Value::new_list(ids))
+    if let Some(merges) = tokenizer_merges("nn.encode", &args[0])? {
+        // BPE: merged tokens are appended after the base alphabet in merge order.
+        let base = tokenizer_itos_count("nn.encode", &args[0])? - merges.len();
+        let mut rank: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+        for (i, pair) in merges.iter().enumerate() {
+            rank.entry(*pair).or_insert(i);
+        }
+        loop {
+            let mut best: Option<(usize, u32, u32)> = None;
+            for w in ids.windows(2) {
+                if let Some(&r) = rank.get(&(w[0], w[1])) {
+                    if best.map_or(true, |(br, _, _)| r < br) {
+                        best = Some((r, w[0], w[1]));
+                    }
+                }
+            }
+            let Some((r, a, b)) = best else { break };
+            let new_id = (base + r) as u32;
+            let mut out = Vec::with_capacity(ids.len());
+            let mut i = 0;
+            while i < ids.len() {
+                if i + 1 < ids.len() && ids[i] == a && ids[i + 1] == b {
+                    out.push(new_id);
+                    i += 2;
+                } else {
+                    out.push(ids[i]);
+                    i += 1;
+                }
+            }
+            ids = out;
+        }
+    }
+    Ok(Value::new_list(ids.into_iter().map(|id| Value::Int(id as i64)).collect()))
 }
 
 /// `nn.decode(tokenizer, ids)` → text.
@@ -1576,10 +1898,25 @@ pub(crate) fn builtin_save_tokenizer(args: &[Value]) -> Result<Value, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let json = AiJson::object(vec![
+    let merges = tokenizer_merges("nn.save_tokenizer", &args[1])?;
+    let mut entries = vec![
         ("format", AiJson::str("gloam-tokenizer/1")),
         ("itos", AiJson::Array(itos.iter().map(|t| AiJson::str(t)).collect())),
-    ]);
+    ];
+    if let Some(merges) = merges {
+        entries.push((
+            "merges",
+            AiJson::Array(
+                merges
+                    .iter()
+                    .map(|(a, b)| {
+                        AiJson::Array(vec![AiJson::Int(*a as i64), AiJson::Int(*b as i64)])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    let json = AiJson::object(entries);
     std::fs::write(&path, json.compact()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(Value::str(&path.display().to_string()))
 }
@@ -1611,7 +1948,27 @@ pub(crate) fn builtin_load_tokenizer(args: &[Value]) -> Result<Value, String> {
                 .ok_or_else(|| "nn.load_tokenizer: 'itos' must contain strings".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(tokenizer_from_itos(itos))
+    let merges = match json.get("merges") {
+        None | Some(AiJson::Null) => None,
+        Some(AiJson::Array(items)) => {
+            let mut merges = Vec::new();
+            for item in items {
+                let Some(pair) = item.as_array() else {
+                    return Err("nn.load_tokenizer: 'merges' must contain [a, b] pairs".to_owned());
+                };
+                if pair.len() != 2 {
+                    return Err("nn.load_tokenizer: each merge needs 2 ids".to_owned());
+                }
+                let (Some(a), Some(b)) = (pair[0].as_i64(), pair[1].as_i64()) else {
+                    return Err("nn.load_tokenizer: merge ids must be ints".to_owned());
+                };
+                merges.push((a as u32, b as u32));
+            }
+            Some(merges)
+        }
+        Some(_) => return Err("nn.load_tokenizer: 'merges' must be an array".to_owned()),
+    };
+    Ok(tokenizer_from_itos(itos, merges))
 }
 
 // ---------------------------------------------------------------- safetensors models
@@ -1953,6 +2310,9 @@ fn __std_nn_save_tokenizer(_nn: any, name: str, tok: any) -> str => __nn_save_to
 fn __std_nn_load_tokenizer(_nn: any, name: str) -> any => __nn_load_tokenizer(name);
 fn __std_nn_save_safetensors(_nn: any, name: str, model: any, meta: any) -> str => __nn_save_safetensors(name, model, meta);
 fn __std_nn_load_safetensors(_nn: any, name: str) -> any => __nn_load_safetensors(name);
+fn __std_nn_pos_embed(_nn: any, max_len: int, dim: int) -> any => __nn_pos_embed(max_len, dim);
+fn __std_nn_generate(_nn: any, model: any, prompt: Tensor, max_new: int, temperature: float, top_k: int) -> [int] => __nn_generate(model, prompt, max_new, temperature, top_k);
+fn __std_nn_bpe(_nn: any, texts: [str], vocab_size: int) -> any => __nn_bpe(texts, vocab_size);
 let nn = {};
 "#;
 
