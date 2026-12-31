@@ -469,20 +469,7 @@ pub fn softmax(a: &TensorRef) -> Result<TensorRef, String> {
     }
     let av = a.values();
     let rows = av.len() / cols;
-    let mut data = vec![0.0; av.len()];
-    for r in 0..rows {
-        let row = &av[r * cols..(r + 1) * cols];
-        let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mut sum = 0.0;
-        for (j, value) in row.iter().enumerate() {
-            let e = (*value - max).exp();
-            data[r * cols + j] = e;
-            sum += e;
-        }
-        for j in 0..cols {
-            data[r * cols + j] /= sum;
-        }
-    }
+    let data = softmax_values(&av, cols, rows);
     let y = data.clone();
     let inputs = if a.requires_grad { vec![Rc::clone(a)] } else { Vec::new() };
     let backward = move |g: &[f64]| {
@@ -627,6 +614,555 @@ pub fn grad(loss: &TensorRef, params: &[TensorRef]) -> Result<Vec<TensorRef>, St
         out.push(raw(p.shape.clone(), g, false, None));
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------- shapes and normalization
+
+/// Memory layout is unchanged; only the shape changes.
+pub fn reshape(a: &TensorRef, shape: Vec<usize>) -> Result<TensorRef, String> {
+    let data = a.values();
+    if shape_size(&shape) != data.len() {
+        return Err(format!(
+            "reshape: cannot reshape {} ({} values) into {}",
+            fmt_shape(&a.shape),
+            data.len(),
+            fmt_shape(&shape)
+        ));
+    }
+    let inputs = if a.requires_grad { vec![Rc::clone(a)] } else { Vec::new() };
+    // Flat order is identical, so the gradient of an input element is its own gradient.
+    Ok(make(shape, data, inputs, Box::new(move |g: &[f64]| vec![g.to_vec()])))
+}
+
+/// Reorder the axes: `out.shape[i] == a.shape[order[i]]`.
+pub fn permute(a: &TensorRef, order: &[usize]) -> Result<TensorRef, String> {
+    let rank = a.rank();
+    if order.len() != rank {
+        return Err(format!(
+            "permute: expected {rank} axes for {}, got {}",
+            fmt_shape(&a.shape),
+            order.len()
+        ));
+    }
+    let mut seen = vec![false; rank];
+    for &axis in order {
+        if axis >= rank || seen[axis] {
+            return Err(format!(
+                "permute: {:?} is not a permutation of the {} axes of {}",
+                order, rank, fmt_shape(&a.shape)
+            ));
+        }
+        seen[axis] = true;
+    }
+    let out_shape: Vec<usize> = order.iter().map(|&axis| a.shape[axis]).collect();
+    let mut in_strides = vec![1usize; rank];
+    for i in (0..rank).rev() {
+        if i + 1 < rank {
+            in_strides[i] = in_strides[i + 1] * a.shape[i + 1];
+        }
+    }
+    let n = a.numel();
+    let av = a.values();
+    let mut data = vec![0.0; n];
+    if n > 0 {
+        for (linear, slot) in data.iter_mut().enumerate() {
+            let mut rem = linear;
+            let mut offset = 0;
+            for i in (0..rank).rev() {
+                let dim = out_shape[i];
+                let coord = rem % dim;
+                rem /= dim;
+                offset += coord * in_strides[order[i]];
+            }
+            *slot = av[offset];
+        }
+    }
+    let inputs = if a.requires_grad { vec![Rc::clone(a)] } else { Vec::new() };
+    let order_b = order.to_vec();
+    let out_shape_b = out_shape.clone();
+    let backward = move |g: &[f64]| {
+        let mut gin = vec![0.0; n];
+        if n > 0 {
+            for (linear, &value) in g.iter().enumerate() {
+                let mut rem = linear;
+                let mut offset = 0;
+                for i in (0..rank).rev() {
+                    let dim = out_shape_b[i];
+                    let coord = rem % dim;
+                    rem /= dim;
+                    offset += coord * in_strides[order_b[i]];
+                }
+                gin[offset] = value;
+            }
+        }
+        vec![gin]
+    };
+    Ok(make(out_shape, data, inputs, Box::new(backward)))
+}
+
+/// Swap the last two axes (2D transpose generalized to batched tensors).
+pub fn swap_last(a: &TensorRef) -> Result<TensorRef, String> {
+    let rank = a.rank();
+    if rank < 2 {
+        return Err(format!("swap_last expects a tensor of rank >= 2, got {}", fmt_shape(&a.shape)));
+    }
+    let mut order: Vec<usize> = (0..rank).collect();
+    order.swap(rank - 2, rank - 1);
+    permute(a, &order)
+}
+
+/// Matrix multiply over the last two axes with shared leading batch dimensions:
+/// `[..., M, K] @ [..., K, N] -> [..., M, N]`.
+pub fn batched_matmul(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String> {
+    if a.rank() < 3 || b.rank() < 3 || a.rank() != b.rank() {
+        return Err(format!(
+            "batched_matmul expects tensors of the same rank >= 3, got {} and {}",
+            fmt_shape(&a.shape),
+            fmt_shape(&b.shape)
+        ));
+    }
+    let rank = a.rank();
+    let lead = a.shape[..rank - 2].to_vec();
+    if b.shape[..rank - 2] != lead[..] {
+        return Err(format!(
+            "batched_matmul: batch dimensions differ: {} and {}",
+            fmt_shape(&a.shape),
+            fmt_shape(&b.shape)
+        ));
+    }
+    let (m, k) = (a.shape[rank - 2], a.shape[rank - 1]);
+    let (k2, n) = (b.shape[rank - 2], b.shape[rank - 1]);
+    if k != k2 {
+        return Err(format!(
+            "batched_matmul shape mismatch: {} and {}",
+            fmt_shape(&a.shape),
+            fmt_shape(&b.shape)
+        ));
+    }
+    let batch = shape_size(&lead);
+    let av = a.values();
+    let bv = b.values();
+    let mut data = vec![0.0; batch * m * n];
+    for bi in 0..batch {
+        let (ab, bb, cb) = (bi * m * k, bi * k * n, bi * m * n);
+        for i in 0..m {
+            for p in 0..k {
+                let aip = av[ab + i * k + p];
+                if aip != 0.0 {
+                    for j in 0..n {
+                        data[cb + i * n + j] += aip * bv[bb + p * n + j];
+                    }
+                }
+            }
+        }
+    }
+    let a_req = a.requires_grad;
+    let b_req = b.requires_grad;
+    let mut inputs = Vec::new();
+    if a_req {
+        inputs.push(Rc::clone(a));
+    }
+    if b_req {
+        inputs.push(Rc::clone(b));
+    }
+    let av_b = av.clone();
+    let bv_b = bv.clone();
+    let backward = move |g: &[f64]| {
+        let mut out = Vec::new();
+        if a_req {
+            let mut ga = vec![0.0; batch * m * k];
+            for bi in 0..batch {
+                let (gb, bb, ab) = (bi * m * n, bi * k * n, bi * m * k);
+                for i in 0..m {
+                    for j in 0..n {
+                        let gij = g[gb + i * n + j];
+                        if gij != 0.0 {
+                            for p in 0..k {
+                                ga[ab + i * k + p] += gij * bv_b[bb + p * n + j];
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(ga);
+        }
+        if b_req {
+            let mut gb = vec![0.0; batch * k * n];
+            for bi in 0..batch {
+                let (cg, ab, bb) = (bi * m * n, bi * m * k, bi * k * n);
+                for i in 0..m {
+                    for p in 0..k {
+                        let aip = av_b[ab + i * k + p];
+                        if aip != 0.0 {
+                            for j in 0..n {
+                                gb[bb + p * n + j] += aip * g[cg + i * n + j];
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(gb);
+        }
+        out
+    };
+    let mut out_shape = lead;
+    out_shape.push(m);
+    out_shape.push(n);
+    Ok(make(out_shape, data, inputs, Box::new(backward)))
+}
+
+fn softmax_values(av: &[f64], cols: usize, rows: usize) -> Vec<f64> {
+    let mut data = vec![0.0; av.len()];
+    for r in 0..rows {
+        let row = &av[r * cols..(r + 1) * cols];
+        let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut sum = 0.0;
+        for (j, value) in row.iter().enumerate() {
+            let e = (*value - max).exp();
+            data[r * cols + j] = e;
+            sum += e;
+        }
+        for j in 0..cols {
+            data[r * cols + j] /= sum;
+        }
+    }
+    data
+}
+
+/// Inverted dropout: zero each element with probability `rate` and scale the rest
+/// by `1 / (1 - rate)`. Deterministic for a given `rng` state.
+pub fn dropout(a: &TensorRef, rate: f64, rng: &mut Rng) -> Result<TensorRef, String> {
+    if !(0.0..1.0).contains(&rate) {
+        return Err(format!("dropout rate must be in [0, 1), got {rate}"));
+    }
+    let av = a.values();
+    let keep_scale = 1.0 / (1.0 - rate);
+    let mut scales = Vec::with_capacity(av.len());
+    for _ in 0..av.len() {
+        scales.push(if rng.next_f64() < rate { 0.0 } else { keep_scale });
+    }
+    let data: Vec<f64> = av.iter().zip(&scales).map(|(x, s)| x * s).collect();
+    let inputs = if a.requires_grad { vec![Rc::clone(a)] } else { Vec::new() };
+    let backward = move |g: &[f64]| {
+        vec![g.iter().zip(&scales).map(|(gi, s)| gi * s).collect()]
+    };
+    Ok(make(a.shape.clone(), data, inputs, Box::new(backward)))
+}
+
+/// Gaussian Error Linear Unit (tanh approximation), elementwise.
+pub fn gelu(a: &TensorRef) -> Result<TensorRef, String> {
+    const C: f64 = 0.797_884_560_802_865_4; // sqrt(2 / pi)
+    let av = a.values();
+    let data: Vec<f64> = av
+        .iter()
+        .map(|&x| 0.5 * x * (1.0 + (C * (x + 0.044_715 * x * x * x)).tanh()))
+        .collect();
+    let xv = av.clone();
+    let inputs = if a.requires_grad { vec![Rc::clone(a)] } else { Vec::new() };
+    let backward = move |g: &[f64]| {
+        let ga: Vec<f64> = g
+            .iter()
+            .zip(&xv)
+            .map(|(&gi, &x)| {
+                let t = (C * (x + 0.044_715 * x * x * x)).tanh();
+                let du = C * (1.0 + 3.0 * 0.044_715 * x * x);
+                let dy = 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * du;
+                gi * dy
+            })
+            .collect();
+        vec![ga]
+    };
+    Ok(make(a.shape.clone(), data, inputs, Box::new(backward)))
+}
+
+/// Layer normalization over the last axis: `gamma * (x - mean) / sqrt(var + eps) + beta`.
+pub fn layer_norm(
+    a: &TensorRef,
+    gamma: &TensorRef,
+    beta: &TensorRef,
+    eps: f64,
+) -> Result<TensorRef, String> {
+    let Some(&cols) = a.shape.last() else {
+        return Err("layer_norm expects a tensor with at least one dimension".to_owned());
+    };
+    if cols == 0 {
+        return Err("layer_norm on an empty axis".to_owned());
+    }
+    if gamma.shape != vec![cols] || beta.shape != vec![cols] {
+        return Err(format!(
+            "layer_norm: gamma {} and beta {} must have shape [{cols}]",
+            fmt_shape(&gamma.shape),
+            fmt_shape(&beta.shape)
+        ));
+    }
+    let av = a.values();
+    let gv = gamma.values();
+    let bv = beta.values();
+    let rows = av.len() / cols;
+    let mut data = vec![0.0; av.len()];
+    let mut xhat = vec![0.0; av.len()];
+    let mut invs = vec![1.0; rows];
+    for r in 0..rows {
+        let row = &av[r * cols..(r + 1) * cols];
+        let mean = row.iter().sum::<f64>() / cols as f64;
+        let var = row.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / cols as f64;
+        let inv = 1.0 / (var + eps).sqrt();
+        invs[r] = inv;
+        for j in 0..cols {
+            let h = (row[j] - mean) * inv;
+            xhat[r * cols + j] = h;
+            data[r * cols + j] = gv[j] * h + bv[j];
+        }
+    }
+    let a_req = a.requires_grad;
+    let g_req = gamma.requires_grad;
+    let b_req = beta.requires_grad;
+    let mut inputs = Vec::new();
+    if a_req {
+        inputs.push(Rc::clone(a));
+    }
+    if g_req {
+        inputs.push(Rc::clone(gamma));
+    }
+    if b_req {
+        inputs.push(Rc::clone(beta));
+    }
+    let xhat_b = xhat.clone();
+    let gv_b = gv.clone();
+    let backward = move |g: &[f64]| {
+        let mut out = Vec::new();
+        if a_req {
+            let mut ga = vec![0.0; av.len()];
+            for r in 0..rows {
+                let base = r * cols;
+                let mut sum_dxhat = 0.0;
+                let mut sum_dxhat_xhat = 0.0;
+                for j in 0..cols {
+                    let dxhat = g[base + j] * gv_b[j];
+                    sum_dxhat += dxhat;
+                    sum_dxhat_xhat += dxhat * xhat_b[base + j];
+                }
+                for j in 0..cols {
+                    let dxhat = g[base + j] * gv_b[j];
+                    ga[base + j] = (dxhat - (sum_dxhat + xhat_b[base + j] * sum_dxhat_xhat) / cols as f64)
+                        * invs[r];
+                }
+            }
+            out.push(ga);
+        }
+        if g_req {
+            let mut gg = vec![0.0; cols];
+            for r in 0..rows {
+                for j in 0..cols {
+                    gg[j] += g[r * cols + j] * xhat_b[r * cols + j];
+                }
+            }
+            out.push(gg);
+        }
+        if b_req {
+            let mut gb = vec![0.0; cols];
+            for r in 0..rows {
+                for j in 0..cols {
+                    gb[j] += g[r * cols + j];
+                }
+            }
+            out.push(gb);
+        }
+        out
+    };
+    Ok(make(a.shape.clone(), data, inputs, Box::new(backward)))
+}
+
+/// Look up rows of `weight [vocab, dim]` by an integer-valued index tensor; the
+/// output has the index shape followed by `dim`. Gradients scatter-add back to rows.
+pub fn embedding(weight: &TensorRef, ids: &TensorRef) -> Result<TensorRef, String> {
+    if weight.rank() != 2 {
+        return Err(format!(
+            "embedding: weights must be 2D [vocab, dim], got {}",
+            fmt_shape(&weight.shape)
+        ));
+    }
+    let (vocab, dim) = (weight.shape[0], weight.shape[1]);
+    let iv = ids.values();
+    let mut indices = Vec::with_capacity(iv.len());
+    for (i, raw) in iv.iter().enumerate() {
+        if raw.fract() != 0.0 || *raw < 0.0 || *raw >= vocab as f64 {
+            return Err(format!(
+                "embedding: index[{i}] = {raw} is not a token id in 0..{vocab}"
+            ));
+        }
+        indices.push(*raw as usize);
+    }
+    let wv = weight.values();
+    let mut data = Vec::with_capacity(indices.len() * dim);
+    for &id in &indices {
+        data.extend_from_slice(&wv[id * dim..(id + 1) * dim]);
+    }
+    let mut out_shape = ids.shape.clone();
+    out_shape.push(dim);
+    let inputs = if weight.requires_grad { vec![Rc::clone(weight)] } else { Vec::new() };
+    let backward = move |g: &[f64]| {
+        let mut gw = vec![0.0; vocab * dim];
+        for (i, &id) in indices.iter().enumerate() {
+            for j in 0..dim {
+                gw[id * dim + j] += g[i * dim + j];
+            }
+        }
+        vec![gw]
+    };
+    Ok(make(out_shape, data, inputs, Box::new(backward)))
+}
+
+/// 2D convolution, NCHW layout, square or rectangular kernel, stride and zero padding.
+/// `x [N, C, H, W]`, `w [O, C, KH, KW]`, `b [O]` -> `[N, O, OH, OW]`.
+pub fn conv2d(
+    x: &TensorRef,
+    w: &TensorRef,
+    b: &TensorRef,
+    stride: usize,
+    padding: usize,
+) -> Result<TensorRef, String> {
+    if x.rank() != 4 {
+        return Err(format!(
+            "conv2d: input must be 4D [batch, channels, height, width], got {}",
+            fmt_shape(&x.shape)
+        ));
+    }
+    if w.rank() != 4 {
+        return Err(format!(
+            "conv2d: weights must be 4D [out_channels, in_channels, kh, kw], got {}",
+            fmt_shape(&w.shape)
+        ));
+    }
+    if b.rank() != 1 {
+        return Err(format!("conv2d: bias must be 1D [out_channels], got {}", fmt_shape(&b.shape)));
+    }
+    if stride == 0 {
+        return Err("conv2d: stride must be at least 1".to_owned());
+    }
+    let (n, c, h, wd) = (x.shape[0], x.shape[1], x.shape[2], x.shape[3]);
+    let (o, wc, kh, kw) = (w.shape[0], w.shape[1], w.shape[2], w.shape[3]);
+    if wc != c {
+        return Err(format!(
+            "conv2d: weights expect {wc} input channels but input has {c}"
+        ));
+    }
+    if b.shape[0] != o {
+        return Err(format!(
+            "conv2d: bias has {} entries but weights have {o} output channels",
+            b.shape[0]
+        ));
+    }
+    if kh == 0 || kw == 0 {
+        return Err("conv2d: kernel must not be empty".to_owned());
+    }
+    let padded_h = h + 2 * padding;
+    let padded_w = wd + 2 * padding;
+    if padded_h < kh || padded_w < kw {
+        return Err(format!(
+            "conv2d: kernel {kh}x{kw} is larger than the padded input {padded_h}x{padded_w}"
+        ));
+    }
+    let oh = (padded_h - kh) / stride + 1;
+    let ow = (padded_w - kw) / stride + 1;
+    let xv = x.values();
+    let wv = w.values();
+    let bv = b.values();
+    let mut data = vec![0.0; n * o * oh * ow];
+    for ni in 0..n {
+        for oi in 0..o {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let mut sum = bv[oi];
+                    for ci in 0..c {
+                        for ky in 0..kh {
+                            let iy = (oy * stride + ky) as isize - padding as isize;
+                            if iy < 0 || iy >= h as isize {
+                                continue;
+                            }
+                            for kx in 0..kw {
+                                let ix = (ox * stride + kx) as isize - padding as isize;
+                                if ix < 0 || ix >= wd as isize {
+                                    continue;
+                                }
+                                let xi = ((ni * c + ci) * h + iy as usize) * wd + ix as usize;
+                                let wi = ((oi * c + ci) * kh + ky) * kw + kx;
+                                sum += xv[xi] * wv[wi];
+                            }
+                        }
+                    }
+                    data[((ni * o + oi) * oh + oy) * ow + ox] = sum;
+                }
+            }
+        }
+    }
+    let x_req = x.requires_grad;
+    let w_req = w.requires_grad;
+    let b_req = b.requires_grad;
+    let mut inputs = Vec::new();
+    if x_req {
+        inputs.push(Rc::clone(x));
+    }
+    if w_req {
+        inputs.push(Rc::clone(w));
+    }
+    if b_req {
+        inputs.push(Rc::clone(b));
+    }
+    let backward = move |g: &[f64]| {
+        let mut gx = if x_req { vec![0.0; xv.len()] } else { Vec::new() };
+        let mut gw = if w_req { vec![0.0; wv.len()] } else { Vec::new() };
+        let mut gb = if b_req { vec![0.0; o] } else { Vec::new() };
+        for ni in 0..n {
+            for oi in 0..o {
+                for oy in 0..oh {
+                    for ox in 0..ow {
+                        let gv = g[((ni * o + oi) * oh + oy) * ow + ox];
+                        if gv == 0.0 {
+                            continue;
+                        }
+                        if b_req {
+                            gb[oi] += gv;
+                        }
+                        for ci in 0..c {
+                            for ky in 0..kh {
+                                let iy = (oy * stride + ky) as isize - padding as isize;
+                                if iy < 0 || iy >= h as isize {
+                                    continue;
+                                }
+                                for kx in 0..kw {
+                                    let ix = (ox * stride + kx) as isize - padding as isize;
+                                    if ix < 0 || ix >= wd as isize {
+                                        continue;
+                                    }
+                                    let xi = ((ni * c + ci) * h + iy as usize) * wd + ix as usize;
+                                    let wi = ((oi * c + ci) * kh + ky) * kw + kx;
+                                    if w_req {
+                                        gw[wi] += gv * xv[xi];
+                                    }
+                                    if x_req {
+                                        gx[xi] += gv * wv[wi];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if x_req {
+            out.push(gx);
+        }
+        if w_req {
+            out.push(gw);
+        }
+        if b_req {
+            out.push(gb);
+        }
+        out
+    };
+    Ok(make(vec![n, o, oh, ow], data, inputs, Box::new(backward)))
 }
 
 // ---------------------------------------------------------------- deterministic RNG
@@ -817,5 +1353,200 @@ mod tests {
         assert_eq!(randperm(5, 1).len(), 5);
         assert_eq!(randperm(5, 1), randperm(5, 1));
         assert_ne!(randperm(5, 1), randperm(5, 2));
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    fn numeric_grad(values: &[f64], eps: f64, eval: impl Fn(&[f64]) -> f64) -> Vec<f64> {
+        let mut out = Vec::with_capacity(values.len());
+        for i in 0..values.len() {
+            let mut plus = values.to_vec();
+            plus[i] += eps;
+            let mut minus = values.to_vec();
+            minus[i] -= eps;
+            out.push((eval(&plus) - eval(&minus)) / (2.0 * eps));
+        }
+        out
+    }
+
+    fn assert_close(actual: &[f64], expected: &[f64], eps: f64, what: &str) {
+        assert_eq!(actual.len(), expected.len(), "{what}: length");
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert!((a - e).abs() < eps, "{what}[{i}]: analytic {a} vs numeric {e}");
+        }
+    }
+
+    fn sum(t: &TensorRef) -> f64 {
+        t.values().iter().sum()
+    }
+
+    #[test]
+    fn conv2d_forward_and_gradients_match_finite_differences() {
+        let xv = vec![1.0, 0.5, -0.2, 0.3, 0.8, -0.4, 0.1, 0.6, -0.7];
+        let wv = vec![0.5, -0.25, 0.75, 0.1];
+        let bv = vec![0.2];
+        let x = param(vec![1, 1, 3, 3], xv.clone()).unwrap();
+        let w = param(vec![1, 1, 2, 2], wv.clone()).unwrap();
+        let b = param(vec![1], bv.clone()).unwrap();
+        let y = conv2d(&x, &w, &b, 1, 0).unwrap();
+        assert_eq!(y.shape, vec![1, 1, 2, 2]);
+        // top-left: 1*0.5 + 0.5*(-0.25) + 0.3*0.75 + 0.8*0.1 + 0.2
+        assert!((y.values()[0] - 0.88).abs() < 1e-12, "{:?}", y.values());
+        let g = grad(&y, &[x.clone(), w.clone(), b.clone()]).unwrap();
+        let eps = 1e-6;
+        let eval = |x2: &[f64], w2: &[f64], b2: &[f64]| -> f64 {
+            sum(&conv2d(
+                &constant(vec![1, 1, 3, 3], x2.to_vec()).unwrap(),
+                &constant(vec![1, 1, 2, 2], w2.to_vec()).unwrap(),
+                &constant(vec![1], b2.to_vec()).unwrap(),
+                1,
+                0,
+            )
+            .unwrap())
+        };
+        assert_close(&g[0].values(), &numeric_grad(&xv, eps, |v| eval(v, &wv, &bv)), 1e-5, "dx");
+        assert_close(&g[1].values(), &numeric_grad(&wv, eps, |v| eval(&xv, v, &bv)), 1e-5, "dw");
+        assert_close(&g[2].values(), &numeric_grad(&bv, eps, |v| eval(&xv, &wv, v)), 1e-5, "db");
+
+        // Stride 2, padding 1: padded 5x5, kernel 2 -> 2x2 output.
+        let y2 = conv2d(
+            &constant(vec![1, 1, 3, 3], xv.clone()).unwrap(),
+            &constant(vec![1, 1, 2, 2], wv.clone()).unwrap(),
+            &constant(vec![1], bv.clone()).unwrap(),
+            2,
+            1,
+        )
+        .unwrap();
+        assert_eq!(y2.shape, vec![1, 1, 2, 2]);
+        // Top-left of padded view is padding on both axes: only x[0,0] * w[1,1] + b survives.
+        assert!((y2.values()[0] - (1.0 * 0.1 + 0.2)).abs() < 1e-12, "{:?}", y2.values());
+
+        // Shape errors are clear.
+        let big_w = constant(vec![1, 1, 5, 5], vec![0.0; 25]).unwrap();
+        assert!(conv2d(&x, &big_w, &b, 1, 0).unwrap_err().contains("larger"));
+        let bad_w = constant(vec![1, 2, 2, 2], vec![0.0; 8]).unwrap();
+        assert!(conv2d(&x, &bad_w, &b, 1, 0).unwrap_err().contains("input channels"));
+    }
+
+    #[test]
+    fn layer_norm_and_embedding_gradients_match_finite_differences() {
+        let eps = 1e-6;
+        let xv = vec![0.2, -0.5, 1.0, 0.7, 0.1, -0.3];
+        let gv = vec![1.0, 0.5, 1.5];
+        let bv = vec![0.1, -0.2, 0.3];
+        let x = param(vec![2, 3], xv.clone()).unwrap();
+        let gamma = param(vec![3], gv.clone()).unwrap();
+        let beta = param(vec![3], bv.clone()).unwrap();
+        let y = layer_norm(&x, &gamma, &beta, 1e-5).unwrap();
+        assert_eq!(y.shape, vec![2, 3]);
+        // With beta 0 and gamma 1 each row has mean 0 and variance ~1.
+        let plain = layer_norm(&x, &constant(vec![3], vec![1.0; 3]).unwrap(), &constant(vec![3], vec![0.0; 3]).unwrap(), 1e-5).unwrap();
+        let pv = plain.values();
+        for row in pv.chunks(3) {
+            let mean = row.iter().sum::<f64>() / 3.0;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / 3.0;
+            assert!(mean.abs() < 1e-9 && (var - 1.0).abs() < 1e-3, "row {row:?}");
+        }
+        let g = grad(&y, &[x.clone(), gamma.clone(), beta.clone()]).unwrap();
+        let eval = |x2: &[f64], g2: &[f64], b2: &[f64]| -> f64 {
+            sum(&layer_norm(
+                &constant(vec![2, 3], x2.to_vec()).unwrap(),
+                &constant(vec![3], g2.to_vec()).unwrap(),
+                &constant(vec![3], b2.to_vec()).unwrap(),
+                1e-5,
+            )
+            .unwrap())
+        };
+        assert_close(&g[0].values(), &numeric_grad(&xv, eps, |v| eval(v, &gv, &bv)), 1e-5, "dx");
+        assert_close(&g[1].values(), &numeric_grad(&gv, eps, |v| eval(&xv, v, &bv)), 1e-5, "dgamma");
+        assert_close(&g[2].values(), &numeric_grad(&bv, eps, |v| eval(&xv, &gv, v)), 1e-5, "dbeta");
+
+        // Embedding gathers rows and scatters gradients back.
+        let wv = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let ids = constant(vec![3], vec![2.0, 0.0, 2.0]).unwrap();
+        let w = param(vec![3, 2], wv.clone()).unwrap();
+        let e = embedding(&w, &ids).unwrap();
+        assert_eq!(e.shape, vec![3, 2]);
+        assert_eq!(e.values(), vec![0.5, 0.6, 0.1, 0.2, 0.5, 0.6]);
+        let ge = grad(&e, &[w.clone()]).unwrap();
+        let ne = numeric_grad(&wv, eps, |v| {
+            sum(&embedding(&constant(vec![3, 2], v.to_vec()).unwrap(), &ids).unwrap())
+        });
+        assert_close(&ge[0].values(), &ne, 1e-5, "dweight");
+        assert_eq!(ge[0].values(), vec![1.0, 1.0, 0.0, 0.0, 2.0, 2.0]);
+        assert!(embedding(&w, &constant(vec![1], vec![3.0]).unwrap()).is_err());
+    }
+
+    #[test]
+    fn gelu_permute_batched_matmul_gradients_match_finite_differences() {
+        let eps = 1e-6;
+        // gelu
+        let xv = vec![-1.0, 0.3, 1.2, -0.4];
+        let x = param(vec![2, 2], xv.clone()).unwrap();
+        let g = grad(&gelu(&x).unwrap(), &[x.clone()]).unwrap();
+        let numeric = numeric_grad(&xv, eps, |v| sum(&gelu(&constant(vec![2, 2], v.to_vec()).unwrap()).unwrap()));
+        assert_close(&g[0].values(), &numeric, 1e-5, "dgelu");
+        assert!((gelu(&constant(vec![], vec![0.0]).unwrap()).unwrap().values()[0]).abs() < 1e-12);
+
+        // batched_matmul [2,2,2] x [2,2,2]
+        let av = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let bv = vec![0.2, -0.1, 0.4, 0.3, -0.5, 0.25, 0.15, -0.35];
+        let a = param(vec![2, 2, 2], av.clone()).unwrap();
+        let b = param(vec![2, 2, 2], bv.clone()).unwrap();
+        let y = batched_matmul(&a, &b).unwrap();
+        assert_eq!(y.shape, vec![2, 2, 2]);
+        let g = grad(&y, &[a.clone(), b.clone()]).unwrap();
+        let eval_a = |v: &[f64]| {
+            sum(&batched_matmul(&constant(vec![2, 2, 2], v.to_vec()).unwrap(), &constant(vec![2, 2, 2], bv.clone()).unwrap()).unwrap())
+        };
+        let eval_b = |v: &[f64]| {
+            sum(&batched_matmul(&constant(vec![2, 2, 2], av.clone()).unwrap(), &constant(vec![2, 2, 2], v.to_vec()).unwrap()).unwrap())
+        };
+        assert_close(&g[0].values(), &numeric_grad(&av, eps, eval_a), 1e-5, "da");
+        assert_close(&g[1].values(), &numeric_grad(&bv, eps, eval_b), 1e-5, "db");
+        assert!(batched_matmul(&a, &constant(vec![2, 3, 2], vec![0.0; 12]).unwrap()).is_err());
+
+        // permute + reshape + swap_last
+        let pv: Vec<f64> = (0..24).map(|i| i as f64 * 0.1 - 0.7).collect();
+        let p = param(vec![2, 3, 4], pv.clone()).unwrap();
+        let permuted = permute(&p, &[2, 0, 1]).unwrap();
+        assert_eq!(permuted.shape, vec![4, 2, 3]);
+        // out[z, x, y] = p[x, y, z]
+        assert_eq!(permuted.values()[0], pv[0]);
+        assert_eq!(permuted.values()[1], pv[4]);
+        assert_eq!(permuted.values()[3], pv[12]);
+        let y = reshape(&permuted, vec![4, 6]).unwrap();
+        let g = grad(&y, &[p.clone()]).unwrap();
+        let numeric_p = numeric_grad(&pv, eps, |v| {
+            let p2 = constant(vec![2, 3, 4], v.to_vec()).unwrap();
+            sum(&reshape(&permute(&p2, &[2, 0, 1]).unwrap(), vec![4, 6]).unwrap())
+        });
+        assert_close(&g[0].values(), &numeric_p, 1e-5, "dpermute");
+        let swapped = swap_last(&p).unwrap();
+        assert_eq!(swapped.shape, vec![2, 4, 3]);
+        assert_eq!(swapped.values()[1], pv[4]); // swapped[b=0, j=1, i=0] = p[b=0, i=0, j=1]
+        assert!(permute(&p, &[0, 0, 1]).is_err());
+        assert!(reshape(&p, vec![5, 5]).is_err());
+    }
+
+    #[test]
+    fn dropout_is_deterministic_scales_and_masks_gradients() {
+        let xv = vec![1.0; 1000];
+        let x = param(vec![1000], xv).unwrap();
+        let y = dropout(&x, 0.5, &mut Rng::new(42)).unwrap();
+        let yv = y.values();
+        let dropped = yv.iter().filter(|v| **v == 0.0).count();
+        assert!(dropped > 400 && dropped < 600, "dropped {dropped}");
+        assert!(yv.iter().all(|v| *v == 0.0 || (*v - 2.0).abs() < 1e-12));
+        assert_eq!(yv, dropout(&x, 0.5, &mut Rng::new(42)).unwrap().values());
+        let g = grad(&y, &[x.clone()]).unwrap();
+        assert_eq!(g[0].values(), yv, "gradient follows the same mask and scale");
+        let y0 = dropout(&x, 0.0, &mut Rng::new(1)).unwrap();
+        assert!(y0.values().iter().all(|v| (*v - 1.0).abs() < 1e-12));
+        assert!(dropout(&x, 1.0, &mut Rng::new(1)).is_err());
+        assert!(dropout(&x, -0.1, &mut Rng::new(1)).is_err());
     }
 }

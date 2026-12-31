@@ -1,0 +1,32 @@
+// GPU 张量示例（需要带 CUDA 支持编译的 exe：cargo build --release --features cuda）
+// 默认零依赖构建下 gpu.available() 为 false，脚本会提示并跳过。
+import "std/gpu";
+import "std/nn";
+
+print("CUDA available:", gpu.available());
+if gpu.available() {
+    print("device:", gpu.device(), "count:", gpu.device_count());
+
+    // 上传：嵌套列表直接进 GPU；CPU Tensor 用 gpu.upload
+    let a = gpu.from_list([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+    let b = gpu.upload(nn.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]));
+    print("a:", gpu.dims(a), a);
+
+    // 算子：gpu.mm、+ - * /、一元 -（张量与标量均可）
+    let c = gpu.mm(a, b) * 2.0 + 1.0;
+    print("c = a@b*2+1:", gpu.to_list(c));
+
+    // 激活、归一化、损失
+    print("relu:", gpu.to_list(gpu.activation(gpu.from_list([-1.0, 0.5, 2.0]), "relu")));
+    print("softmax:", gpu.to_list(gpu.activation(gpu.from_list([[1.0, 1.0, 0.0]]), "softmax")));
+    print("ln:", gpu.to_list(gpu.normalize(a, gpu.from_list([1.0, 1.0, 1.0]), gpu.from_list([0.0, 0.0, 0.0]))));
+    let logits = gpu.from_list([[2.0, 0.0], [0.0, 2.0]]);
+    print("ce:", gpu.value(gpu.loss(logits, gpu.from_list([0.0, 1.0]))));
+
+    // 形状变换与下载回 CPU Tensor
+    print("view:", gpu.to_list(gpu.view(c, [4])), "t:", gpu.to_list(gpu.t(b)));
+    let back = gpu.download(c);
+    print("cpu:", nn.tolist(back), nn.shape(back));
+} else {
+    print("this exe was built without CUDA (use --features cuda)");
+}

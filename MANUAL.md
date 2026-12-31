@@ -250,6 +250,77 @@ nn.save("iris_mlp_script", net, {"features": ["sepal_length", "sepal_width", "pe
 
 `nn.save` 写出的模型同样可以用 `gloam model show` / `gloam model params` 查看。完整示例见 `examples/train_mlp.glm`。
 
+更多层与工具：
+
+- 卷积：`nn.conv2d(输入通道, 输出通道, 核大小)`（输入 `[N, C, H, W]`），配合 `"relu"` 和 `"flatten"` 接 `nn.linear`
+- Transformer：`nn.embedding(词表, 维度)`、`nn.transformer_block(维度, 头数, 前馈维度, 是否因果)`、`nn.layer_norm(维度)`、`nn.attention(维度, 头数, 是否因果)`、`nn.gelu`
+- Dropout：`nn.dropout(0.1)`，训练前 `nn.train(net)`，评估/预测前 `nn.eval(net)`
+- 分词：`nn.tokenizer(["文本"])` 建字符级词表，`nn.encode(tok, text)` / `nn.decode(tok, ids)`，`nn.save_tokenizer(名字, tok)` / `nn.load_tokenizer(名字)`
+- safetensors：`nn.save_safetensors(名字, net, meta)` / `nn.load_safetensors(名字)`（支持任意层结构）；`gloam model export <名字> [--out 文件]` 把已保存的模型导出为 `.safetensors`
+- 提示：用 `nn.params(...)` 这类方法调用时，避免把局部变量取名成 `params` / `step` 等同名函数，否则会遮蔽模块函数
+
+### GPU（可选）
+
+默认的 `gloam.exe` 只用 CPU。要启用 GPU 需要带 `cuda` feature 重新编译（需要 CUDA Toolkit 12.x 和 NVIDIA 驱动）：
+
+```bash
+set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.2
+cargo build --release --features cuda
+```
+
+```
+import "std/gpu";
+import "std/nn";
+
+print(gpu.available(), gpu.device(), gpu.device_count());
+
+let a = gpu.from_list([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);   // 嵌套列表 -> GpuTensor
+let b = gpu.upload(nn.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]));
+let c = gpu.mm(a, b) * 2.0 + 1.0;                            // + - * /、一元 -
+print(gpu.dims(c), gpu.to_list(c));
+
+let loss = gpu.loss(gpu.from_list([[2.0, 0.0], [0.0, 2.0]]), gpu.from_list([0.0, 1.0]));
+print(gpu.value(loss));
+let back = gpu.download(c);                                  // 回到 CPU Tensor
+print(nn.tolist(back));
+```
+
+`std/gpu` 的完整接口：`gpu.available / device / device_count`、`gpu.from_list / upload / download / dims / value / to_list`、`gpu.mm`、`gpu.activation(g, "relu"|"tanh"|"gelu"|"softmax")`、`gpu.normalize(x, weight, bias)`、`gpu.loss(logits, targets)`、`gpu.view(g, shape)`、`gpu.t(g)`；`GpuTensor` 支持 `+ - * /`（张量或标量）、一元 `-`、`==`/`!=`。
+
+### 在 GPU 上训练
+
+`std/gpu` 也能直接训练（前向、反向传播、AdamW/SGD 都在 GPU 上，f32）：
+
+```
+import "std/gpu";
+
+let data = gpu.dataset(read_csv("examples/iris.csv"),
+    ["sepal_length", "sepal_width", "petal_length", "petal_width"], "species");
+let x = data["x"]; let y = data["y"]; let n = data["samples"];
+
+gpu.set_seed(42);
+let net = gpu.net([gpu.dense(4, 16), "relu", gpu.dense(16, 3)]);
+let params = gpu.trainable(net);
+let opt = gpu.opt_adamw(params, 0.02, 0.0001);
+
+for epoch in 0..60 {
+    let order = gpu.perm(n, epoch);
+    let start = 0;
+    while start < n {
+        let batch = gpu.batch(x, y, slice(order, start, start + 8));
+        let loss = gpu.loss(gpu.fwd(net, batch["x"]), batch["y"]);
+        gpu.update(opt, loss);            // 反向传播 + 参数更新
+        start += 8;
+    }
+}
+let logits = gpu.fwd(net, x);
+print(gpu.value(gpu.loss(logits, y)), gpu.score(logits, y));
+```
+
+可用的层：`gpu.dense(in, out)`、`gpu.norm(d)`（LayerNorm）、`gpu.conv(in, out, k)`（2D 卷积，输入 `[N,C,H,W]`）、`gpu.embed(vocab, dim)`（输入为整数 id 的 `GpuTensor`）、`gpu.self_attention(d_model, heads, causal)`、`gpu.block(d_model, heads, ff, causal)`（pre-LN Transformer block）、`gpu.drop(p)`（`gpu.set_training(net, false)` 关闭）；`gpu.net([...])` 也接受字符串 `"relu"`/`"tanh"`/`"gelu"`/`"softmax"`/`"flatten"`。优化器 `gpu.opt_sgd(params, lr)`、`gpu.opt_adamw(params, lr, weight_decay)`。完整示例见 `examples/train_gpu.glm` 与 `examples/train_gpu_transformer.glm`。
+
+GPU 训练已覆盖 MLP、CNN（conv + flatten + dense）和 Transformer（embed + block + flatten + dense）；`std/nn` 里的 CPU 层和 `std/gpu` 的 GPU 层是两套构造器，需要按设备分别选用。CUDA 版 exe 运行时需要 `cudart64_12.dll` 在 PATH 中（安装 CUDA 时一般已加入）。
+
 ### 调用训练好的模型
 
 `train.fit` 训练的模型可以直接用 `train.predict` 按行预测：

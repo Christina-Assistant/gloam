@@ -1,0 +1,41 @@
+// GPU 训练示例：在 CUDA 上完成前向、反向传播和 AdamW 更新
+// 需要带 CUDA 支持的 exe：scripts\build_cuda.bat（cargo build --release --features cuda）
+import "std/gpu";
+
+print("CUDA:", gpu.available());
+if !gpu.available() {
+    print("this exe was built without CUDA (use --features cuda)");
+} else {
+    let rows = read_csv("examples/iris.csv");
+    let features = ["sepal_length", "sepal_width", "petal_length", "petal_width"];
+    let data = gpu.dataset(rows, features, "species");
+    let x = data["x"];
+    let y = data["y"];
+    let n = data["samples"];
+    print("data:", gpu.dims(x), gpu.dims(y), data["classes"]);
+
+    gpu.set_seed(42);
+    let net = gpu.net([gpu.dense(4, 16), "relu", gpu.dense(16, 3)]);
+    let params = gpu.trainable(net);
+    print("trainable tensors:", len(params));
+    let opt = gpu.opt_adamw(params, 0.02, 0.0001);
+
+    for epoch in 0..60 {
+        let order = gpu.perm(n, epoch);
+        let start = 0;
+        while start < n {
+            let batch = gpu.batch(x, y, slice(order, start, start + 8));
+            let logits = gpu.fwd(net, batch["x"]);
+            let loss = gpu.loss(logits, batch["y"]);
+            gpu.update(opt, loss);
+            start += 8;
+        }
+        if epoch % 10 == 0 || epoch == 59 {
+            let logits = gpu.fwd(net, x);
+            let l = gpu.loss(logits, y);
+            print(f"epoch {epoch} loss {gpu.value(l)} acc {gpu.score(logits, y)}");
+        }
+    }
+    let final_logits = gpu.fwd(net, x);
+    print("final acc:", gpu.score(final_logits, y));
+}

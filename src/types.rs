@@ -473,7 +473,7 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
         ExprKind::Unary { op, rhs } => {
             let t = check_expr(rhs, tenv)?;
             match (op, &t) {
-                (UnOp::Neg, Type::Int | Type::Float | Type::Duration | Type::Any | Type::Tensor) => Ok(t),
+                (UnOp::Neg, Type::Int | Type::Float | Type::Duration | Type::Any | Type::Tensor | Type::GpuTensor) => Ok(t),
                 (UnOp::Not, Type::Bool | Type::Any) => Ok(Type::Bool),
                 _ => Err(Error::ty(span, format!("cannot apply '{}' to {t}", op.symbol()))),
             }
@@ -528,6 +528,18 @@ pub fn binary_type(op: BinOp, lt: &Type, rt: &Type, span: Span) -> Result<Type, 
             (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Tensor, Any)
             | (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Any, Tensor) => Ok(Any),
             (BinOp::Eq | BinOp::Ne, Tensor | Any, Tensor | Any) => Ok(Bool),
+            _ => Err(err()),
+        };
+    }
+    // GPU tensors: same operators as CPU tensors, but the result stays on the GPU.
+    if *lt == GpuTensor || *rt == GpuTensor {
+        return match (op, lt, rt) {
+            (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, GpuTensor, GpuTensor) => Ok(GpuTensor),
+            (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, GpuTensor, Int | Float)
+            | (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Int | Float, GpuTensor) => Ok(GpuTensor),
+            (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, GpuTensor, Any)
+            | (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Any, GpuTensor) => Ok(Any),
+            (BinOp::Eq | BinOp::Ne, GpuTensor | Any, GpuTensor | Any) => Ok(Bool),
             _ => Err(err()),
         };
     }

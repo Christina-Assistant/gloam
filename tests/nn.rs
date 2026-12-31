@@ -282,3 +282,144 @@ print(nn.shape(single), nn.shape(nn.softmax(single)));
         );
     }
 }
+
+#[test]
+fn dropout_conv_transformer_tokenizer_and_safetensors_work_end_to_end() {
+    let dir = temp_dir("features");
+    let script = r#"
+import "std/nn";
+
+// Dropout: deterministic with a seed, active while training, identity after eval.
+nn.seed(7);
+let d = nn.sequential([nn.dropout(0.5)]);
+let fill = nn.ones([2, 4]);
+nn.seed(7);
+let trained = nn.tolist(nn.forward(d, fill));
+nn.eval(d);
+let evaled = nn.tolist(nn.forward(d, fill));
+nn.seed(7);
+nn.train(d);
+print("dropout:", trained, evaled, nn.tolist(nn.forward(d, fill)) == trained);
+
+// Conv2d layer block: [1,1,4,4] -> conv 2 filters k=2 -> [1,2,3,3] -> flatten [1,18] -> linear [1,3].
+nn.seed(3);
+let conv = nn.sequential([nn.conv2d(1, 2, 2), "relu", "flatten", nn.linear(18, 3)]);
+print("conv:", nn.shape(nn.forward(conv, nn.ones([1, 1, 4, 4]))), len(nn.params(conv)));
+
+// Character tokenizer: encode / decode / save / load.
+let tok = nn.tokenizer(["hello world"]);
+let ids = nn.encode(tok, "hello world");
+print("tok:", ids, nn.decode(tok, ids));
+let tok_path = nn.save_tokenizer("demo_tok", tok);
+let tok2 = nn.load_tokenizer("demo_tok");
+print("tok saved:", tok_path.ends_with("demo_tok.tokenizer.json"), nn.decode(tok2, nn.encode(tok2, "world")));
+
+// Transformer block: embedding [2,4] ids -> [2,4,8] -> block -> flatten [2,32] -> linear [2,4].
+nn.seed(11);
+let seq = nn.tensor([[1.0, 2.0, 3.0, 4.0], [0.0, 5.0, 1.0, 2.0]]);
+let tf = nn.sequential([
+    nn.embedding(8, 8),
+    nn.transformer_block(8, 2, 16, true),
+    "flatten",
+    nn.linear(32, 4),
+]);
+let logits = nn.forward(tf, seq);
+print("tf:", nn.shape(logits), len(nn.params(tf)));
+let targets = nn.tensor([0.0, 3.0]);
+let net_params = nn.params(tf);
+let opt = nn.adamw(net_params, 0.01, 0.0001);
+let before = nn.item(nn.cross_entropy(logits, targets));
+for round in 0..5 {
+    let loss = nn.cross_entropy(nn.forward(tf, seq), targets);
+    nn.step(opt, nn.grad(loss, net_params));
+}
+let after = nn.item(nn.cross_entropy(nn.forward(tf, seq), targets));
+print("tf train:", after < before);
+
+// The JSON model format only holds MLPs; conv/transformer models use safetensors.
+let st_path = nn.save_safetensors("tf_demo", tf, {"features": ["token"], "label": "class", "classes": ["a", "b", "c", "d"]});
+print("st saved:", st_path.ends_with("tf_demo.safetensors"));
+let loaded = nn.load_safetensors("tf_demo");
+let a = nn.tolist(nn.forward(tf, seq));
+let b = nn.tolist(nn.forward(loaded, seq));
+print("st reload:", nn.shape(nn.forward(loaded, seq)), len(nn.params(loaded)), abs(a[0][0] - b[0][0]) < 0.001);
+
+// A JSON-saved MLP can also be written as safetensors and loaded back.
+nn.seed(5);
+let mlp = nn.sequential([nn.linear(2, 4), "relu", nn.linear(4, 3)]);
+nn.save("mlp_model", mlp, {"features": ["a", "b"], "label": "y", "classes": ["x", "y", "z"]});
+"#;
+    std::fs::write(dir.join("feat.glm"), script).unwrap();
+    let run = |script: &str, extra: &[&str]| {
+        let output = Command::new(gloam())
+            .args(extra)
+            .arg(script)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{script}: {stderr}");
+        stdout
+    };
+    let vm = run("feat.glm", &[]);
+    let tree = run("feat.glm", &["--tree"]);
+    assert_eq!(vm, tree, "backends must agree");
+    let lines: Vec<&str> = vm.lines().collect();
+    assert_eq!(lines.len(), 8, "{vm}");
+    assert_eq!(
+        lines[0],
+        "dropout: [[2.0, 2.0, 2.0, 2.0], [0.0, 0.0, 2.0, 2.0]] [[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]] true"
+    );
+    assert_eq!(lines[1], "conv: [1, 3] 4");
+    assert_eq!(lines[2], "tok: [3, 2, 4, 4, 5, 0, 7, 5, 6, 4, 1] hello world");
+    assert_eq!(lines[3], "tok saved: true world");
+    assert_eq!(lines[4], "tf: [2, 4] 15");
+    assert_eq!(lines[5], "tf train: true");
+    assert_eq!(lines[6], "st saved: true");
+    assert_eq!(lines[7], "st reload: [2, 4] 15 true");
+
+    // safetensors file: valid header length, F32 tensors, __metadata__ carrying the model.
+    let file = dir.join(".gloam").join("models").join("tf_demo.safetensors");
+    let bytes = std::fs::read(&file).unwrap();
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header = std::str::from_utf8(&bytes[8..8 + header_len]).unwrap();
+    assert!(header.contains("\"__metadata__\""), "{header}");
+    assert!(header.contains("\"gloam.model\""), "{header}");
+    assert!(header.contains("\"dtype\":\"F32\""), "{header}");
+    assert!(header.contains("\"layer1.attn.wq\""), "{header}");
+    assert!(header.contains("\"layer1.ff1_w\""), "{header}");
+
+    // CLI export of a JSON-stored model, then load it with nn.load_safetensors.
+    let output = Command::new(gloam())
+        .args(["model", "export", "mlp_model"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let exported = dir.join(".gloam").join("models").join("mlp_model.safetensors");
+    assert!(exported.is_file());
+    let check = r#"
+import "std/nn";
+let from_json = nn.load("mlp_model");
+let from_st = nn.load_safetensors("mlp_model");
+let x = nn.tensor([[0.5, -0.25]]);
+let a = nn.tolist(nn.forward(from_json, x));
+let b = nn.tolist(nn.forward(from_st, x));
+print(nn.shape(nn.forward(from_st, x)), abs(a[0][0] - b[0][0]) < 0.001, len(nn.params(from_st)));
+"#;
+    std::fs::write(dir.join("check.glm"), check).unwrap();
+    let out = run("check.glm", &[]);
+    assert_eq!(out.trim(), "[1, 3] true 4");
+
+    // Errors are clear.
+    let bad = r#"
+import "std/nn";
+let tok = nn.tokenizer(["abc"]);
+nn.encode(tok, "z");
+"#;
+    std::fs::write(dir.join("bad.glm"), bad).unwrap();
+    let output = Command::new(gloam()).arg("bad.glm").current_dir(&dir).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown character"));
+}

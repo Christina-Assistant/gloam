@@ -54,6 +54,9 @@ gloam check hello.glm      # 只做类型检查
 | `gloam model list` | 列出 `.gloam/models/` 里训练出的模型（结构 / 参数量 / 准确率） |
 | `gloam model show <name>` | 查看模型架构、超参、指标、哈希与权重统计（`--json` 输出机器可读格式） |
 | `gloam model params <name>` | 查看权重与偏置（`--layer <i>`、`--limit <n>`、`--json`） |
+| `gloam model export <name> [--out <file>]` | 把存储的模型导出为 safetensors 文件（默认 `.gloam/models/<name>.safetensors`） |
+
+GPU 是可选 Cargo feature：`cargo build --release --features cuda` 构建带 CUDA 的版本（需要 CUDA Toolkit 与可用的 NVIDIA 驱动），默认构建仍为零依赖 CPU 版。
 | `gloam skills list` | 列出 `.gloam/skills/` 里已保存的技能 |
 | `gloam skills show <name>` / `verify <name>` / `verify --all` / `remove <name>` | 查看元数据 / 校验源码哈希 / 全量校验 / 删除技能 |
 | `gloam skills add <name> <file>` | 先 `gloam check` 再保存人工技能（verified） |
@@ -245,7 +248,8 @@ print("音频服务启动正常");
 | 命令行 / 系统 | `args()`、`env(name)`、`exec(cmd, args)` → `{code, stdout, stderr}`（沙箱下禁用） |
 | 训练编排 | `import "std/train";`：`train.start`、`train.exec`、`train.metric`、`train.finish`、`train.metrics`、`train.runs`、`train.run` |
 | 模型训练 | `import "std/train";`：`train.fit`、`train.predict`、`train.models`、`train.model`、`train.weights`、`train.layer_weights` |
-| 张量 / 自动求导 | `import "std/nn";`：`nn.tensor`、`nn.zeros`、`nn.matmul`、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`、`nn.cross_entropy`、`nn.linear`、`nn.sequential`、`nn.forward`、`nn.params`、`nn.grad`、`nn.sgd`、`nn.adamw`、`nn.step`、`nn.table`、`nn.select`、`nn.randperm`、`nn.save`、`nn.load` |
+| GPU（可选） | `cargo build --release --features cuda` 后 `import "std/gpu";`：张量 `gpu.from_list/upload/download/dims/value/to_list`、算子 `gpu.mm/activation/normalize/loss/view/t`、训练 `gpu.set_seed/dense/norm/conv/embed/self_attention/block/drop/flatten/set_training/net/fwd/trainable/opt_sgd/opt_adamw/update/score/dataset/batch/perm`，`GpuTensor` 类型与 `+ - * /`、一元 `-`、`==/!=` 运算符 |
+| 张量 / 自动求导 | `import "std/nn";`：`nn.tensor`、`nn.zeros`、`nn.matmul`、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`、`nn.cross_entropy`、`nn.linear`、`nn.sequential`、`nn.forward`、`nn.params`、`nn.grad`、`nn.sgd`、`nn.adamw`、`nn.step`、`nn.table`、`nn.select`、`nn.randperm`、`nn.save`、`nn.load`、`nn.conv2d`、`nn.dropout`、`nn.train`、`nn.eval`、`nn.layer_norm`、`nn.embedding`、`nn.attention`、`nn.transformer_block`、`nn.gelu`、`nn.flatten`、`nn.tokenizer`、`nn.encode`、`nn.decode`、`nn.save_tokenizer`、`nn.load_tokenizer`、`nn.save_safetensors`、`nn.load_safetensors` |
 | JSON | `to_json(x)`、`from_json(s)` |
 | 错误 | `fail(msg)` |
 
@@ -385,6 +389,20 @@ nn.save("iris_mlp_script", net, {"features": features, "label": "species",
 - **数据**：`nn.table(rows, features, label)` → `{x, y, classes, samples}`（类别按字母序）、`nn.randperm(n, seed)`、`nn.select(x, y, indices)`
 - **保存与查看**：`nn.save(name, model, meta)` 写入 `.gloam/models/<name>.json`，`meta` 需要 `features`、`label`、`classes`，可选 `loss`/`accuracy`/`val_loss`/`val_accuracy`/`samples`/`activation`；之后 `gloam model show <name>`、`gloam model params <name>` 与 `train.fit` 的模型用法相同
 - **加载调用**：`nn.load(name)` 读回 `.gloam/models/<name>.json`（`nn.save` 和 `train.fit` 两种来源都支持），返回带 `features`/`classes`/`label` 的 sequential 模型，参数仍可求导（可继续训练）；配合 `nn.forward` / `nn.softmax` 做推理
+- **卷积与归一化**：`nn.conv2d(in, out, k)`（NCHW、stride 1、无 padding，输入 `[N, C, H, W]`，权重 `[out, in, k, k]`）、`nn.layer_norm(d)`（最后一维）、`nn.flatten(x)` / 层 `"flatten"`（`[B, ...] -> [B, rest]`）、`nn.gelu(x)` / 层 `"gelu"`
+- **Transformer 组件**：`nn.embedding(vocab, dim)`（输入为整数 id 张量，反向 scatter-add 到词表）、`nn.attention(d_model, heads, causal)`（多头缩放点积自注意力，输入 `[B, T, d_model]`）、`nn.transformer_block(d_model, heads, ff, causal)`（pre-LN 注意力 + 残差 + GELU FFN + 残差）；所有层都可放进 `nn.sequential`，参数自动进入 `nn.params`
+- **Dropout**：`nn.dropout(p)` 默认训练模式生效（按 `nn.seed` 的随机流确定性采样 `1/(1-p)` 缩放），`nn.eval(model)` 关闭、`nn.train(model)` 重新打开（返回模型本身）
+- **Tokenizer**：`nn.tokenizer(texts)` 构建字符级词表（按字符排序，确定性）；`nn.encode(tok, text)` → `[int]`、`nn.decode(tok, ids)` → `str`；`nn.save_tokenizer(name, tok)` / `nn.load_tokenizer(name)` 存取 `.gloam/models/<name>.tokenizer.json`
+- **safetensors**：`nn.save_safetensors(name, model, meta)` 把任意层结构（含 conv2d / embedding / attention / transformer_block）写成 `.gloam/models/<name>.safetensors`（F32 张量 + `__metadata__` 中的层描述 JSON），`nn.load_safetensors(name)` 读回可调用模型；`train.fit`/`nn.save` 的 JSON 模型可用 `gloam model export <name> [--out file]` 导出为 safetensors。注意 `nn.save`（JSON 格式）只支持 linear/激活 MLP，遇到其他层会提示改用 `nn.save_safetensors`
+- **GPU（可选 feature）**：`cargo build --release --features cuda` 后 `import "std/gpu";` 提供一等公民 `GpuTensor`（Candle CUDA，f32）：
+  - 设备：`gpu.available()`、`gpu.device()`、`gpu.device_count()`
+  - 传输：`gpu.from_list(嵌套列表)`、`gpu.upload(tensor)`、`gpu.download(g)`（回 CPU `Tensor`）、`gpu.dims(g)`、`gpu.value(g)`（单元素）、`gpu.to_list(g)`
+  - 算子：`gpu.mm(a, b)`（2D 矩阵乘）、`gpu.activation(g, "relu"|"tanh"|"gelu"|"softmax")`、`gpu.normalize(x, weight, bias)`（LayerNorm）、`gpu.loss(logits, targets)`（交叉熵，索引或 one-hot）、`gpu.view(g, shape)`、`gpu.t(g)`（2D 转置）
+  - 运算符：`+ - * /`（张量间广播或与 int/float 标量）、一元 `-`、`==`/`!=`；类型注解 `let g: GpuTensor = ...`
+  - **GPU 训练**：`gpu.set_seed(n)`；层 `gpu.dense(in, out)`、`gpu.norm(d)`（LayerNorm）、`gpu.conv(in, out, k)`（2D 卷积，NCHW）、`gpu.embed(vocab, dim)`（词嵌入）、`gpu.self_attention(d_model, heads, causal)`（多头自注意力）、`gpu.block(d_model, heads, ff, causal)`（pre-LN Transformer block）、`gpu.drop(p)`（dropout，`gpu.set_training(net, false)` 关闭）；`gpu.net([...])` 还接受 `"relu"`/`"tanh"`/`"gelu"`/`"softmax"`/`"flatten"`；`gpu.fwd(net, x)`（前向并记录计算图）、`gpu.trainable(net)`（全部参数 `GpuTensor`）、`gpu.opt_sgd(params, lr)` / `gpu.opt_adamw(params, lr, wd)`、`gpu.update(opt, loss)`（在 GPU 上反向传播并原地更新参数）、`gpu.score(logits, targets)`（准确率）、`gpu.dataset(rows, features, label)`、`gpu.batch(x, y, indices)`、`gpu.perm(n, seed)`
+  - 示例：`examples/gpu_matmul.glm`（算子/推理）、`examples/train_gpu.glm`（MLP 训练，iris 60 轮 loss 1.006→0.012、准确率 100%）、`examples/train_gpu_transformer.glm`（embedding + causal transformer_block + dense，10 步 loss 1.595→0.001）。默认构建中 `gpu.available()` 为 `false`，构造/运算返回“built without CUDA”错误。CUDA 版 exe 约 35MB 且运行时需要 `cudart64_12.dll`（CUDA bin 在 PATH 中），默认 exe 仍约 1.9MB
+  - 本机（CUDA 12.2 + VS 2022）可用 `scripts/build_cuda.bat` 编译（已处理 nvcc 与 MSVC 14.43 的兼容性检查）
+- **尚未做**：`std/nn` 层自动路由到 GPU（目前 GPU 训练用 `std/gpu` 的层构造器，CPU 训练用 `std/nn`）、bf16/f16、RoPE/位置编码、LoRA、Muon、BPE tokenizer
 - 完整示例见 `examples/train_mlp.glm`；梯度正确性由 `src/tensor.rs` 的有限差分测试覆盖，VM 与树遍历后端结果一致
 
 ### 调用训练好的模型

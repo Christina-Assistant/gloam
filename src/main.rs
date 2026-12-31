@@ -38,6 +38,8 @@ usage:
                         show a model's architecture, hyperparameters and metrics
   gloam model params <name> [--layer <i>] [--limit <n>] [--json]
                         show a model's weights and biases
+  gloam model export <name> [--out <file.safetensors>]
+                        write a stored model as safetensors
   gloam skills list     list saved skills under .gloam/skills
   gloam skills show <name>
   gloam skills add <name> <file> [--description <text>] [--signature <text>]
@@ -490,7 +492,8 @@ fn model_cmd(args: &[&str]) -> u8 {
 usage:
   gloam model list [--json]
   gloam model show <name> [--json]
-  gloam model params <name> [--layer <index>] [--limit <n>] [--json]";
+  gloam model params <name> [--layer <index>] [--limit <n>] [--json]
+  gloam model export <name> [--out <file.safetensors>]";
     let project = match project_dir() {
         Ok(dir) => dir,
         Err(message) => {
@@ -596,6 +599,33 @@ usage:
                 } else {
                     model.params_text(layer, limit).map(|text| print!("{text}"))
                 }
+            })
+        }
+        ["export", name, rest @ ..] => {
+            let mut out: Option<String> = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match *arg {
+                    "--out" => match iter.next() {
+                        Some(path) => out = Some((*path).to_string()),
+                        None => {
+                            eprintln!("error: --out needs a file path");
+                            return 2;
+                        }
+                    },
+                    other => {
+                        eprintln!("error: unknown option '{other}' for `gloam model export`\n{USAGE}");
+                        return 2;
+                    }
+                }
+            }
+            store.load(name).and_then(|model| {
+                let path = match out {
+                    Some(path) => std::path::PathBuf::from(path),
+                    None => store.root().join(format!("{}.safetensors", model.name)),
+                };
+                gloam_lang::nn::export_model_to_safetensors(&model, &path)
+                    .map(|()| println!("{}", path.display()))
             })
         }
         _ => {

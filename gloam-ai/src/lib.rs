@@ -25,6 +25,7 @@ pub mod growth;
 pub mod json;
 pub mod model;
 pub mod provenance;
+pub mod safetensors;
 pub mod provider;
 pub mod skill;
 

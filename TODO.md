@@ -232,17 +232,22 @@ Rust 后端：Candle + CUDA（线代 / 卷积 / attention / 归约）
 - [x] **M1 Tensor + autograd 原型**（纯 Rust 实现，未引入 Candle；Candle/CUDA 后置到 M3）
   - 已落地（M1-lite）：`gloam-ai/src/model.rs` 纯 Rust 零依赖 MLP 分类器（ReLU/Tanh、softmax 交叉熵、AdamW、seed 确定性、留出集），`std/train` 的 `train.fit/predict/models/model/weights/layer_weights`，模型存 `.gloam/models/<name>.json`（含权重/超参/指标/数据与配置哈希），`gloam model list|show|params [--json]` 查看模型参数等信息，示例 `examples/train_iris.glm`
   - 已落地（`std/nn`）：`src/tensor.rs` 的 `Tensor` 值（`Value::Tensor`、静态类型 `Tensor`）与隐式计算图反向传播；逐元素 `+ - * /`（NumPy 广播）、一元 `-`、`nn.matmul`、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`、`nn.cross_entropy`（类别索引 / one-hot）；`nn.linear`/`nn.sequential`/`nn.forward`/`nn.params`、`nn.grad(loss, params)`、`nn.sgd`/`nn.adamw`/`nn.step`、`nn.table`/`nn.select`/`nn.randperm`、`nn.save`（导出到 `.gloam/models/`，与 `gloam model show|params` 打通）；训练循环由 gloam 脚本自己写，VM 与树遍历后端结果一致；`src/tensor.rs` 单元测试用有限差分对照解析梯度（gradcheck）
-  - 尚未做：形状类型 `Tensor[[B, T, D], f32]`（目前只有 `Tensor` 类型，形状在运行时检查）、对任意 gloam 函数求导的 `grad`（目前按 `std/nn` 算子构图）、Candle/CUDA 后端（M3）、回归/MSE 等其他损失、dropout/卷积等层、f16/bf16、safetensors 格式、`nn` 模块的静态 `check_call` 类型规则（目前运行时检查参数）
+  - 已落地（M1+ 深度网络层）：`nn.dropout(p)` 与 `nn.train(model)` / `nn.eval(model)`；`nn.conv2d(in, out, k)`；`nn.gelu` / `nn.flatten`；`nn.layer_norm(d)`、`nn.embedding(vocab, dim)`、`nn.attention(d_model, heads, causal)`（多头自注意力）、`nn.transformer_block(d_model, heads, ff, causal)`（pre-LN + 因果掩码 + GELU FFN）；字符级 tokenizer `nn.tokenizer/encode/decode/save_tokenizer/load_tokenizer`；safetensors 读写 `gloam_ai::safetensors` + `nn.save_safetensors/load_safetensors` + `gloam model export <name> [--out file]`（可按任意层结构保存，F32）
+  - 尚未做：形状类型 `Tensor[[B, T, D], f32]`（目前只有 `Tensor` 类型，形状在运行时检查）、对任意 gloam 函数求导的 `grad`（目前按 `std/nn` 算子构图）、Candle/CUDA 后端（M3，需 CUDA 工具链或引入 candle 依赖，本机无 CUDA toolkit）、回归/MSE 等其他损失、RoPE/LoRA/Muon、BPE tokenizer、f16/bf16、`nn` 模块的静态 `check_call` 类型规则（目前运行时检查参数）
 - [ ] **M2 小 Transformer 自包含训练**（数月）：LayerNorm / RoPE / Attention / LoRA / AdamW / Muon + tokenizer + safetensors + seed 回放；单 exe 训练 `micro_forge.py` 规模模型
+  - 已落地：LayerNorm、多头自注意力（含因果掩码）、Transformer block、Embedding、dropout（train/eval）、字符级 tokenizer、safetensors 存取、seed 确定性；尚未做：RoPE/位置编码、LoRA、Muon、BPE tokenizer、按序列的 next-token 训练工具（reshape/pooling 等便利层）、与 `micro_forge.py` 规模对齐
 - [ ] **M3 GPU / 微调**：Candle CUDA 后端、bf16、LoRA 微调小模型（如 Qwen 1.5B adapter），与 Vesper 权重/推理互通
+  - 已落地：可选 Cargo feature `cuda`（`cargo build --release --features cuda`，Candle 0.11.1，默认构建仍零依赖）+ `std/gpu` GPU 张量库：`GpuTensor` 值/类型、`from_list/upload/download/dims/value/to_list`、`mm`、`activation(relu/tanh/gelu/softmax)`、`normalize`、`loss`、`view`、`t`、`+ - * /`/一元 `-`/`==` 运算符，RTX 4070 Laptop（CUDA 12.2）实测通过
+  - 已落地 GPU 训练：Candle `Var` 可训练参数 + 自动求导；`gpu.set_seed/dense/norm/conv/embed/self_attention/block/drop/set_training/net/fwd/trainable/opt_sgd/opt_adamw/update/score/dataset/batch/perm`；`examples/train_gpu.glm`（MLP，RTX 4070 上 iris 60 轮 loss 1.006→0.012、准确率 100%）、`examples/train_gpu_transformer.glm`（embedding + causal transformer_block + dense，10 步 loss 1.595→0.001）、CNN（conv + flatten + dense）实测通过
+  - 尚未做：`std/nn` 层自动路由 GPU、bf16、LoRA、与 Vesper 权重互通
 - [ ] **M4 可微编程**：任意 gloam 函数可 `grad`，图优化、混合精度、kernel DSL（研究方向，长期）
 
 各阶段需要落地的改造点：
 
 - [x] `value.rs` / `types.rs`：新增 `Tensor` 值与 `Tensor` 静态类型（`Tensor[[...], dtype]` 形状类型与 dtype 待做）
-- [x] `builtins.rs` + `src/tensor.rs` / `src/nn.rs`：张量算子、层、优化器、数据加载（tokenizer、safetensors 待做）
+- [x] `builtins.rs` + `src/tensor.rs` / `src/nn.rs` / `gloam-ai/src/safetensors.rs`：张量算子、卷积/Transformer 层、优化器、数据加载、字符 tokenizer、safetensors 存取
 - [x] `interp.rs` / `vm.rs`：算子调度与 autograd 图（两个后端共用 `interp::binary` 与 `tensor` 模块；设备上下文待做）
-- [x] 测试：数值梯度对照（`src/tensor.rs` 单元测试）、形状/广播错误用例、小模型确定性训练回归（`tests/nn.rs`，VM 与树后端逐位一致）
+- [x] 测试：数值梯度对照（`src/tensor.rs` 单元测试，覆盖 conv2d/layer_norm/embedding/gelu/batched_matmul/permute/dropout）、形状/广播错误用例、小模型与 Transformer 块训练、tokenizer、safetensors 往返（`tests/nn.rs`，VM 与树后端逐位一致）
 
 ## 风险与不做
 

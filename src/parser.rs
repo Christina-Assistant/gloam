@@ -332,6 +332,7 @@ impl Parser {
                 "str" => Ok(Type::Str),
                 "any" => Ok(Type::Any),
                 "Tensor" => Ok(Type::Tensor),
+                "GpuTensor" => Ok(Type::GpuTensor),
                 // A struct or enum; the type checker rejects undeclared names.
                 other => Ok(Type::Named(other.to_string())),
             },
@@ -617,6 +618,7 @@ impl Parser {
         if let Some(source) = crate::ai::std_module(&path)
             .or_else(|| crate::train::std_module(&path))
             .or_else(|| crate::nn::std_module(&path))
+            .or_else(|| crate::gpu::std_module(&path))
         {
             let key = PathBuf::from(format!("\0{path}"));
             if self.loading.contains(&key) {

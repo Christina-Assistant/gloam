@@ -25,6 +25,7 @@ pub mod builtins;
 pub mod compile;
 pub mod error;
 pub mod gc;
+pub mod gpu;
 pub mod interp;
 pub mod json;
 pub mod lexer;

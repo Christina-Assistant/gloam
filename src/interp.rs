@@ -429,6 +429,7 @@ pub(crate) fn unary(op: UnOp, v: Value, span: Span) -> Result<Value, Error> {
             .ok_or_else(|| rt(span, "integer overflow")),
         (UnOp::Neg, Value::Float(x)) => Ok(Value::Float(-x)),
         (UnOp::Neg, Value::Tensor(t)) => Ok(Value::Tensor(crate::tensor::neg(&t))),
+        (UnOp::Neg, g @ Value::GpuTensor(_)) => crate::gpu::neg_op(&g).map_err(|msg| rt(span, msg)),
         (UnOp::Not, v) => Ok(Value::Bool(!v.is_truthy())),
         (UnOp::Neg, other) => Err(rt(
             span,
@@ -449,6 +450,9 @@ fn compare<T: PartialOrd + ?Sized>(op: BinOp, a: &T, b: &T) -> bool {
 /// Arithmetic and comparison on two evaluated operands. Integer arithmetic is
 /// checked: overflow is an error, never a panic or a silent wrap (P0-1).
 pub fn binary(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Error> {
+    if matches!(l, Value::GpuTensor(_)) || matches!(r, Value::GpuTensor(_)) {
+        return crate::gpu::binary_op(op, &l, &r).map_err(|msg| rt(span, msg));
+    }
     if matches!(l, Value::Tensor(_)) || matches!(r, Value::Tensor(_)) {
         return tensor_binary(op, l, r, span);
     }

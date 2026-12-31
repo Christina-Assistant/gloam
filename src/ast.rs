@@ -34,6 +34,8 @@ pub enum Type {
     EnumNs(String),
     /// A dense numeric tensor (shape is checked at run time).
     Tensor,
+    /// A CUDA tensor living on the GPU (always forward-only).
+    GpuTensor,
 }
 
 impl Type {
@@ -81,6 +83,7 @@ impl fmt::Display for Type {
             Type::Datetime => write!(f, "datetime"),
             Type::EnumNs(name) => write!(f, "enum {name}"),
             Type::Tensor => write!(f, "Tensor"),
+            Type::GpuTensor => write!(f, "GpuTensor"),
         }
     }
 }

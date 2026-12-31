@@ -22,8 +22,10 @@ use gloam_ai::model::{
     self as ai_model, Activation as ModelActivation, Layer as ModelLayer, Metrics as ModelMetrics,
     ModelStore,
 };
+use gloam_ai::safetensors;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::rc::Rc;
 
 thread_local! {
@@ -103,7 +105,7 @@ fn tensor_list(caller: &str, value: &Value) -> Result<Vec<TensorRef>, String> {
 
 // ---------------------------------------------------------------- tensor construction / viewing
 
-fn nested_numbers(
+pub(crate) fn nested_numbers(
     caller: &str,
     value: &Value,
     depth: usize,
@@ -148,7 +150,7 @@ fn nested_numbers(
     }
 }
 
-fn nested_value(data: &[f64], shape: &[usize], dim: usize, offset: &mut usize) -> Value {
+pub(crate) fn nested_value(data: &[f64], shape: &[usize], dim: usize, offset: &mut usize) -> Value {
     if dim == shape.len() {
         let value = data[*offset];
         *offset += 1;
@@ -163,6 +165,57 @@ fn nested_value(data: &[f64], shape: &[usize], dim: usize, offset: &mut usize) -
 
 fn zeros_like(t: &TensorRef) -> TensorRef {
     tensor::zeros(t.shape.clone())
+}
+
+/// Next SplitMix64 output from the thread-local parameter RNG (seeded by `nn.seed`).
+fn next_u64() -> u64 {
+    RNG.with(|rng| {
+        let state = rng.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        rng.set(state);
+        z
+    })
+}
+
+/// `count` uniform values in `[-limit, limit)` from the deterministic RNG.
+fn random_weights(count: usize, limit: f64) -> Vec<f64> {
+    (0..count)
+        .map(|_| {
+            let unit = (next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            (unit * 2.0 - 1.0) * limit
+        })
+        .collect()
+}
+
+fn int_field(caller: &str, value: &Value, key: &str) -> Result<i64, String> {
+    match get_field(value, key) {
+        Some(Value::Int(n)) => Ok(n),
+        Some(other) => Err(format!("{caller}: '{key}' must be an int, got {}", other.type_name())),
+        None => Err(format!("{caller}: missing '{key}'")),
+    }
+}
+
+fn float_field(caller: &str, value: &Value, key: &str) -> Result<f64, String> {
+    match get_field(value, key) {
+        Some(v) => float_arg(caller, &v, key),
+        None => Err(format!("{caller}: missing '{key}'")),
+    }
+}
+
+fn bool_field(caller: &str, value: &Value, key: &str) -> Result<bool, String> {
+    match get_field(value, key) {
+        Some(Value::Bool(b)) => Ok(b),
+        Some(other) => Err(format!("{caller}: '{key}' must be a bool, got {}", other.type_name())),
+        None => Err(format!("{caller}: missing '{key}'")),
+    }
+}
+
+fn tensor_field(caller: &str, value: &Value, key: &str) -> Result<TensorRef, String> {
+    let field = get_field(value, key).ok_or_else(|| format!("{caller}: missing '{key}'"))?;
+    tensor_arg(caller, &field)
 }
 
 /// `nn.tensor(nested_lists)` → Tensor.
@@ -275,18 +328,280 @@ pub(crate) fn builtin_cross_entropy(args: &[Value]) -> Result<Value, String> {
     Ok(Value::Tensor(tensor::cross_entropy(&logits, &targets)?))
 }
 
+fn bool_arg(caller: &str, value: &Value, what: &str) -> Result<bool, String> {
+    match value {
+        Value::Bool(b) => Ok(*b),
+        other => Err(format!("{caller}: {what} must be a bool, got {}", other.type_name())),
+    }
+}
+
+/// Elementwise GELU (tanh approximation).
+pub(crate) fn builtin_gelu(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.gelu() expects 1 argument, got {}", args.len()));
+    }
+    let a = tensor_arg("nn.gelu", &args[0])?;
+    Ok(Value::Tensor(tensor::gelu(&a)?))
+}
+
+/// Flatten every axis after the batch axis: `[B, ...] -> [B, rest]`.
+pub(crate) fn builtin_flatten(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.flatten() expects 1 argument, got {}", args.len()));
+    }
+    let a = tensor_arg("nn.flatten", &args[0])?;
+    if a.rank() < 2 {
+        return Err(format!(
+            "nn.flatten expects a tensor of rank >= 2, got {}",
+            tensor::fmt_shape(&a.shape)
+        ));
+    }
+    let batch = a.shape[0];
+    let rest: usize = a.shape[1..].iter().product();
+    Ok(Value::Tensor(tensor::reshape(&a, vec![batch, rest])?))
+}
+
 // ---------------------------------------------------------------- layers and models
 
+fn build_layer_norm(d_model: usize) -> Result<Value, String> {
+    let gamma = tensor::param(vec![d_model], vec![1.0; d_model])?;
+    let beta = tensor::param(vec![d_model], vec![0.0; d_model])?;
+    Ok(map_of(vec![
+        ("kind", Value::str("layer_norm")),
+        ("d_model", Value::Int(d_model as i64)),
+        ("eps", Value::Float(1e-5)),
+        ("gamma", Value::Tensor(gamma)),
+        ("beta", Value::Tensor(beta)),
+    ]))
+}
+
+fn build_attention(d_model: usize, heads: usize, causal: bool) -> Result<Value, String> {
+    if d_model == 0 || heads == 0 || d_model % heads != 0 {
+        return Err(format!(
+            "nn.attention: d_model ({d_model}) must be a positive multiple of heads ({heads})"
+        ));
+    }
+    let limit = 1.0 / (d_model as f64).sqrt();
+    let mut entries = vec![
+        ("kind", Value::str("attention")),
+        ("d_model", Value::Int(d_model as i64)),
+        ("heads", Value::Int(heads as i64)),
+        ("causal", Value::Bool(causal)),
+    ];
+    for key in ["wq", "wk", "wv", "wo"] {
+        let w = tensor::param(vec![d_model, d_model], random_weights(d_model * d_model, limit))?;
+        entries.push((key, Value::Tensor(w)));
+    }
+    Ok(map_of(entries))
+}
+
+/// `nn.layer_norm(d_model)` → layer-normalization layer over the last axis.
+pub(crate) fn builtin_layer_norm(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.layer_norm() expects 1 argument, got {}", args.len()));
+    }
+    let d = int_arg("nn.layer_norm", &args[0], "d_model")?;
+    if d <= 0 {
+        return Err(format!("nn.layer_norm: d_model must be positive, got {d}"));
+    }
+    build_layer_norm(d as usize)
+}
+
+/// `nn.embedding(vocab, dim)` → token embedding table `[vocab, dim]`.
+pub(crate) fn builtin_embedding(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.embedding() expects 2 arguments, got {}", args.len()));
+    }
+    let vocab = int_arg("nn.embedding", &args[0], "vocab")?;
+    let dim = int_arg("nn.embedding", &args[1], "dim")?;
+    if vocab <= 0 || dim <= 0 {
+        return Err(format!(
+            "nn.embedding: vocab and dim must be positive, got {vocab} and {dim}"
+        ));
+    }
+    let (vocab, dim) = (vocab as usize, dim as usize);
+    let weight = tensor::param(vec![vocab, dim], random_weights(vocab * dim, 0.02))?;
+    Ok(map_of(vec![
+        ("kind", Value::str("embedding")),
+        ("vocab", Value::Int(vocab as i64)),
+        ("dim", Value::Int(dim as i64)),
+        ("weight", Value::Tensor(weight)),
+    ]))
+}
+
+/// `nn.attention(d_model, heads, causal)` → multi-head self-attention layer.
+pub(crate) fn builtin_attention(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 3 {
+        return Err(format!("nn.attention() expects 3 arguments, got {}", args.len()));
+    }
+    let d_model = int_arg("nn.attention", &args[0], "d_model")?;
+    let heads = int_arg("nn.attention", &args[1], "heads")?;
+    let causal = bool_arg("nn.attention", &args[2], "causal")?;
+    if d_model <= 0 || heads <= 0 {
+        return Err(format!(
+            "nn.attention: d_model and heads must be positive, got {d_model} and {heads}"
+        ));
+    }
+    build_attention(d_model as usize, heads as usize, causal)
+}
+
+/// `nn.transformer_block(d_model, heads, ff, causal)` → pre-LN Transformer block
+/// (attention + residual, then GELU feed-forward + residual).
+pub(crate) fn builtin_transformer_block(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 4 {
+        return Err(format!(
+            "nn.transformer_block() expects 4 arguments, got {}",
+            args.len()
+        ));
+    }
+    let d_model = int_arg("nn.transformer_block", &args[0], "d_model")?;
+    let heads = int_arg("nn.transformer_block", &args[1], "heads")?;
+    let ff = int_arg("nn.transformer_block", &args[2], "ff")?;
+    let causal = bool_arg("nn.transformer_block", &args[3], "causal")?;
+    if d_model <= 0 || heads <= 0 || ff <= 0 {
+        return Err(format!(
+            "nn.transformer_block: d_model, heads and ff must be positive, got {d_model}, {heads}, {ff}"
+        ));
+    }
+    let (d, h, f) = (d_model as usize, heads as usize, ff as usize);
+    let attn = build_attention(d, h, causal)?;
+    let ln1 = build_layer_norm(d)?;
+    let ln2 = build_layer_norm(d)?;
+    let limit = (6.0 / (d + f) as f64).sqrt();
+    let ff1_w = tensor::param(vec![f, d], random_weights(f * d, limit))?;
+    let ff1_b = tensor::param(vec![f], vec![0.0; f])?;
+    let ff2_w = tensor::param(vec![d, f], random_weights(d * f, limit))?;
+    let ff2_b = tensor::param(vec![d], vec![0.0; d])?;
+    Ok(map_of(vec![
+        ("kind", Value::str("transformer_block")),
+        ("d_model", Value::Int(d as i64)),
+        ("heads", Value::Int(h as i64)),
+        ("ff", Value::Int(f as i64)),
+        ("causal", Value::Bool(causal)),
+        ("attn", attn),
+        ("ln1", ln1),
+        ("ln2", ln2),
+        ("ff1_w", Value::Tensor(ff1_w)),
+        ("ff1_b", Value::Tensor(ff1_b)),
+        ("ff2_w", Value::Tensor(ff2_w)),
+        ("ff2_b", Value::Tensor(ff2_b)),
+    ]))
+}
+
+/// `nn.conv2d(in_channels, out_channels, kernel)` → 2D convolution layer (NHWC input
+/// `[batch, channels, height, width]`, stride 1, no padding).
+pub(crate) fn builtin_conv2d(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 3 {
+        return Err(format!("nn.conv2d() expects 3 arguments, got {}", args.len()));
+    }
+    let in_ch = int_arg("nn.conv2d", &args[0], "in_channels")?;
+    let out_ch = int_arg("nn.conv2d", &args[1], "out_channels")?;
+    let kernel = int_arg("nn.conv2d", &args[2], "kernel")?;
+    if in_ch <= 0 || out_ch <= 0 || kernel <= 0 {
+        return Err(format!(
+            "nn.conv2d: in_channels, out_channels and kernel must be positive, got {in_ch}, {out_ch}, {kernel}"
+        ));
+    }
+    let (ic, oc, k) = (in_ch as usize, out_ch as usize, kernel as usize);
+    let limit = (6.0 / ((ic + oc) * k * k) as f64).sqrt();
+    let w = tensor::param(vec![oc, ic, k, k], random_weights(oc * ic * k * k, limit))?;
+    let b = tensor::param(vec![oc], vec![0.0; oc])?;
+    Ok(map_of(vec![
+        ("kind", Value::str("conv2d")),
+        ("in_channels", Value::Int(ic as i64)),
+        ("out_channels", Value::Int(oc as i64)),
+        ("kernel", Value::Int(k as i64)),
+        ("w", Value::Tensor(w)),
+        ("b", Value::Tensor(b)),
+    ]))
+}
+
+/// `nn.dropout(p)` → inverted-dropout layer, active until `nn.eval(model)`.
+pub(crate) fn builtin_dropout(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.dropout() expects 1 argument, got {}", args.len()));
+    }
+    let p = float_arg("nn.dropout", &args[0], "p")?;
+    if !(0.0..1.0).contains(&p) {
+        return Err(format!("nn.dropout: p must be in [0, 1), got {p}"));
+    }
+    Ok(map_of(vec![
+        ("kind", Value::str("dropout")),
+        ("p", Value::Float(p)),
+        ("training", Value::Bool(true)),
+    ]))
+}
+
+fn set_training(value: &Value, on: bool) {
+    match value {
+        Value::Map(map) => {
+            let kind = match map.borrow().get(&Key::Str("kind".into())) {
+                Some(Value::Str(kind)) => Some(kind.to_string()),
+                _ => None,
+            };
+            if kind.as_deref() == Some("dropout") {
+                map.borrow_mut().insert(Key::Str("training".into()), Value::Bool(on));
+                return;
+            }
+            let children: Vec<Value> = map.borrow().values().cloned().collect();
+            for child in &children {
+                set_training(child, on);
+            }
+        }
+        Value::List(items) => {
+            let items: Vec<Value> = items.borrow().clone();
+            for item in &items {
+                set_training(item, on);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `nn.train(model)` → dropout layers enabled (returns the model).
+pub(crate) fn builtin_train(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.train() expects 1 argument, got {}", args.len()));
+    }
+    set_training(&args[0], true);
+    Ok(args[0].clone())
+}
+
+/// `nn.eval(model)` → dropout layers disabled (returns the model).
+pub(crate) fn builtin_eval(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.eval() expects 1 argument, got {}", args.len()));
+    }
+    set_training(&args[0], false);
+    Ok(args[0].clone())
+}
+
 fn check_layer(layer: &Value) -> Result<Value, String> {
+    const KINDS: [&str; 12] = [
+        "linear",
+        "conv2d",
+        "relu",
+        "tanh",
+        "gelu",
+        "softmax",
+        "flatten",
+        "dropout",
+        "layer_norm",
+        "embedding",
+        "attention",
+        "transformer_block",
+    ];
     match layer {
         Value::Str(name) => match &**name {
-            "relu" | "tanh" | "softmax" => Ok(map_of(vec![("kind", Value::str(name))])),
+            "relu" | "tanh" | "gelu" | "softmax" | "flatten" => {
+                Ok(map_of(vec![("kind", Value::str(name))]))
+            }
             other => Err(format!(
-                "nn.sequential: unknown layer '{other}' (expected linear(..), \"relu\", \"tanh\" or \"softmax\")"
+                "nn.sequential: unknown layer '{other}' (expected a layer map or one of \"relu\", \"tanh\", \"gelu\", \"softmax\", \"flatten\")"
             )),
         },
         Value::Map(_) => match kind_of("nn.sequential", layer)?.as_str() {
-            "linear" | "relu" | "tanh" | "softmax" => Ok(layer.clone()),
+            kind if KINDS.contains(&kind) => Ok(layer.clone()),
             other => Err(format!("nn.sequential: unknown layer kind '{other}'")),
         },
         other => Err(format!(
@@ -310,20 +625,7 @@ pub(crate) fn builtin_linear(args: &[Value]) -> Result<Value, String> {
     }
     let (inputs, outputs) = (inputs as usize, outputs as usize);
     let limit = (6.0 / (inputs + outputs) as f64).sqrt();
-    let mut weights = Vec::with_capacity(inputs * outputs);
-    RNG.with(|rng| {
-        let mut state = rng.get();
-        for _ in 0..inputs * outputs {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let unit = (z >> 11) as f64 / (1u64 << 53) as f64;
-            weights.push((unit * 2.0 - 1.0) * limit);
-        }
-        rng.set(state);
-    });
+    let weights = random_weights(inputs * outputs, limit);
     let w = tensor::param(vec![outputs, inputs], weights)?;
     let b = tensor::param(vec![outputs], vec![0.0; outputs])?;
     Ok(map_of(vec![
@@ -367,12 +669,138 @@ fn apply_linear(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
     tensor::add(&y, &b)
 }
 
+fn apply_layer_norm_map(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
+    let gamma = tensor_field("nn.forward", layer, "gamma")?;
+    let beta = tensor_field("nn.forward", layer, "beta")?;
+    let eps = match get_field(layer, "eps") {
+        Some(v) => float_arg("nn.forward", &v, "eps")?,
+        None => 1e-5,
+    };
+    tensor::layer_norm(x, &gamma, &beta, eps)
+}
+
+fn apply_attention(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
+    let d_model = int_field("nn.forward", layer, "d_model")? as usize;
+    let heads = int_field("nn.forward", layer, "heads")? as usize;
+    let causal = bool_field("nn.forward", layer, "causal")?;
+    if heads == 0 || d_model % heads != 0 {
+        return Err(format!(
+            "nn.forward: attention d_model {d_model} is not divisible by heads {heads}"
+        ));
+    }
+    if x.rank() != 3 || x.shape[2] != d_model {
+        return Err(format!(
+            "nn.forward: attention expects input [batch, seq, {d_model}], got {}",
+            tensor::fmt_shape(&x.shape)
+        ));
+    }
+    let (b, t, d) = (x.shape[0], x.shape[1], x.shape[2]);
+    let dh = d / heads;
+    let wq = tensor_field("nn.forward", layer, "wq")?;
+    let wk = tensor_field("nn.forward", layer, "wk")?;
+    let wv = tensor_field("nn.forward", layer, "wv")?;
+    let wo = tensor_field("nn.forward", layer, "wo")?;
+    let flat = tensor::reshape(x, vec![b * t, d])?;
+    let project = |w: &TensorRef| -> Result<TensorRef, String> {
+        let y = tensor::matmul(&flat, &tensor::transpose(w)?)?;
+        let split = tensor::reshape(&y, vec![b, t, heads, dh])?;
+        tensor::permute(&split, &[0, 2, 1, 3]) // [B, H, T, Dh]
+    };
+    let q = project(&wq)?;
+    let k = project(&wk)?;
+    let v = project(&wv)?;
+    let kt = tensor::swap_last(&k)?; // [B, H, Dh, T]
+    let scores = tensor::batched_matmul(&q, &kt)?; // [B, H, T, T]
+    let scale = 1.0 / (dh as f64).sqrt();
+    let mut scores = tensor::mul(&scores, &tensor::scalar(scale))?;
+    if causal {
+        let mut mask = vec![0.0; t * t];
+        for i in 0..t {
+            for j in 0..t {
+                if j > i {
+                    mask[i * t + j] = -1e9;
+                }
+            }
+        }
+        let mask = tensor::constant(vec![t, t], mask)?;
+        scores = tensor::add(&scores, &mask)?;
+    }
+    let weights = tensor::softmax(&scores)?;
+    let ctx = tensor::batched_matmul(&weights, &v)?; // [B, H, T, Dh]
+    let merged = tensor::permute(&ctx, &[0, 2, 1, 3])?; // [B, T, H, Dh]
+    let merged = tensor::reshape(&merged, vec![b * t, d])?;
+    let out = tensor::matmul(&merged, &tensor::transpose(&wo)?)?;
+    tensor::reshape(&out, vec![b, t, d])
+}
+
+fn apply_transformer_block(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
+    let d_model = int_field("nn.forward", layer, "d_model")? as usize;
+    if x.rank() != 3 || x.shape[2] != d_model {
+        return Err(format!(
+            "nn.forward: transformer_block expects input [batch, seq, {d_model}], got {}",
+            tensor::fmt_shape(&x.shape)
+        ));
+    }
+    let (b, t, d) = (x.shape[0], x.shape[1], x.shape[2]);
+    let attn = get_field(layer, "attn").ok_or("nn.forward: transformer_block has no 'attn'")?;
+    let ln1 = get_field(layer, "ln1").ok_or("nn.forward: transformer_block has no 'ln1'")?;
+    let ln2 = get_field(layer, "ln2").ok_or("nn.forward: transformer_block has no 'ln2'")?;
+    let h = apply_layer_norm_map(&ln1, x)?;
+    let a = apply_attention(&attn, &h)?;
+    let y = tensor::add(x, &a)?;
+    let h2 = apply_layer_norm_map(&ln2, &y)?;
+    let flat = tensor::reshape(&h2, vec![b * t, d])?;
+    let ff1_w = tensor_field("nn.forward", layer, "ff1_w")?;
+    let ff1_b = tensor_field("nn.forward", layer, "ff1_b")?;
+    let ff2_w = tensor_field("nn.forward", layer, "ff2_w")?;
+    let ff2_b = tensor_field("nn.forward", layer, "ff2_b")?;
+    let ff = tensor::add(&tensor::matmul(&flat, &tensor::transpose(&ff1_w)?)?, &ff1_b)?;
+    let ff = tensor::gelu(&ff)?;
+    let out = tensor::add(&tensor::matmul(&ff, &tensor::transpose(&ff2_w)?)?, &ff2_b)?;
+    let out = tensor::reshape(&out, vec![b, t, d])?;
+    tensor::add(&y, &out)
+}
+
 fn apply_layer(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
     match kind_of("nn.forward", layer)?.as_str() {
         "linear" => apply_linear(layer, x),
         "relu" => tensor::relu(x),
         "tanh" => tensor::tanh(x),
+        "gelu" => tensor::gelu(x),
         "softmax" => tensor::softmax(x),
+        "flatten" => {
+            if x.rank() < 2 {
+                return Err(format!(
+                    "nn.forward: flatten expects rank >= 2, got {}",
+                    tensor::fmt_shape(&x.shape)
+                ));
+            }
+            let batch = x.shape[0];
+            let rest: usize = x.shape[1..].iter().product();
+            tensor::reshape(x, vec![batch, rest])
+        }
+        "dropout" => {
+            let p = float_field("nn.forward", layer, "p")?;
+            let training = bool_field("nn.forward", layer, "training")?;
+            if training && p > 0.0 {
+                let mut rng = tensor::Rng::new(next_u64());
+                tensor::dropout(x, p, &mut rng)
+            } else {
+                Ok(Rc::clone(x))
+            }
+        }
+        "conv2d" => {
+            let w = tensor_field("nn.forward", layer, "w")?;
+            let b = tensor_field("nn.forward", layer, "b")?;
+            tensor::conv2d(x, &w, &b, 1, 0)
+        }
+        "layer_norm" => apply_layer_norm_map(layer, x),
+        "embedding" => {
+            let weight = tensor_field("nn.forward", layer, "weight")?;
+            tensor::embedding(&weight, x)
+        }
+        "attention" => apply_attention(layer, x),
+        "transformer_block" => apply_transformer_block(layer, x),
         other => Err(format!("nn.forward: unknown layer kind '{other}'")),
     }
 }
@@ -421,7 +849,36 @@ fn collect_params(model: &Value, out: &mut Vec<Value>) -> Result<(), String> {
             }
             Ok(())
         }
-        "relu" | "tanh" | "softmax" => Ok(()),
+        "conv2d" | "embedding" | "layer_norm" | "attention" | "transformer_block" => {
+            let keys: &[&str] = match kind_of("nn.params", model)?.as_str() {
+                "conv2d" => &["w", "b"],
+                "embedding" => &["weight"],
+                "layer_norm" => &["gamma", "beta"],
+                "attention" => &["wq", "wk", "wv", "wo"],
+                _ => &["ff1_w", "ff1_b", "ff2_w", "ff2_b"],
+            };
+            if kind_of("nn.params", model)? == "transformer_block" {
+                for nested in ["attn", "ln1", "ln2"] {
+                    let child = get_field(model, nested)
+                        .ok_or_else(|| format!("nn.params: transformer_block has no '{nested}'"))?;
+                    collect_params(&child, out)?;
+                }
+            }
+            for key in keys {
+                match get_field(model, key) {
+                    Some(Value::Tensor(t)) => out.push(Value::Tensor(t)),
+                    Some(other) => {
+                        return Err(format!(
+                            "nn.params: layer field '{key}' must be a Tensor, got {}",
+                            other.type_name()
+                        ))
+                    }
+                    None => return Err(format!("nn.params: layer has no '{key}'")),
+                }
+            }
+            Ok(())
+        }
+        "relu" | "tanh" | "gelu" | "softmax" | "flatten" | "dropout" => Ok(()),
         other => Err(format!("nn.params: unknown layer kind '{other}'")),
     }
 }
@@ -822,8 +1279,14 @@ pub(crate) fn builtin_save(args: &[Value]) -> Result<Value, String> {
     };
     let mut layers = Vec::new();
     for layer in &layers_value {
-        if kind_of(caller, layer)? != "linear" {
-            continue;
+        match kind_of(caller, layer)?.as_str() {
+            "linear" => {}
+            "relu" | "tanh" | "gelu" | "softmax" | "flatten" => continue,
+            other => {
+                return Err(format!(
+                    "{caller}: the JSON model format only stores linear/activation MLP layers, got '{other}'; use nn.save_safetensors for conv/transformer models"
+                ))
+            }
         }
         let w_value = get_field(layer, "w").ok_or("nn.save: linear layer has no 'w'")?;
         let b_value = get_field(layer, "b").ok_or("nn.save: linear layer has no 'b'")?;
@@ -977,6 +1440,472 @@ pub(crate) fn builtin_load(args: &[Value]) -> Result<Value, String> {
     ]))
 }
 
+// ---------------------------------------------------------------- tokenizer
+
+fn tokenizer_itos(caller: &str, tok: &Value) -> Result<Vec<String>, String> {
+    match get_field(tok, "itos") {
+        Some(Value::List(items)) => items
+            .borrow()
+            .iter()
+            .map(|item| match item {
+                Value::Str(s) => Ok(s.to_string()),
+                other => Err(format!(
+                    "{caller}: tokenizer 'itos' must contain strings, got {}",
+                    other.type_name()
+                )),
+            })
+            .collect(),
+        _ => Err(format!("{caller}: expected a tokenizer map with 'itos'")),
+    }
+}
+
+fn tokenizer_from_itos(itos: Vec<String>) -> Value {
+    let mut stoi = BTreeMap::new();
+    for (i, token) in itos.iter().enumerate() {
+        stoi.insert(Key::Str(token.as_str().into()), Value::Int(i as i64));
+    }
+    map_of(vec![
+        ("kind", Value::str("tokenizer")),
+        ("itos", Value::new_list(itos.iter().map(|t| Value::str(t)).collect())),
+        ("stoi", Value::new_map(stoi)),
+    ])
+}
+
+/// `nn.tokenizer(texts)` → character-level tokenizer (sorted vocabulary).
+pub(crate) fn builtin_tokenizer(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.tokenizer() expects 1 argument, got {}", args.len()));
+    }
+    let Value::List(texts) = &args[0] else {
+        return Err(format!(
+            "nn.tokenizer: expected a list of strings, got {}",
+            args[0].type_name()
+        ));
+    };
+    let mut chars: BTreeSet<char> = BTreeSet::new();
+    for item in texts.borrow().iter() {
+        match item {
+            Value::Str(s) => chars.extend(s.chars()),
+            other => {
+                return Err(format!(
+                    "nn.tokenizer: expected strings, got {}",
+                    other.type_name()
+                ))
+            }
+        }
+    }
+    if chars.is_empty() {
+        return Err("nn.tokenizer: the corpus has no characters".to_owned());
+    }
+    Ok(tokenizer_from_itos(chars.into_iter().map(|c| c.to_string()).collect()))
+}
+
+/// `nn.encode(tokenizer, text)` → list of token ids.
+pub(crate) fn builtin_encode(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.encode() expects 2 arguments, got {}", args.len()));
+    }
+    let Value::Str(text) = &args[1] else {
+        return Err(format!("nn.encode: text must be a str, got {}", args[1].type_name()));
+    };
+    let Some(Value::Map(stoi)) = get_field(&args[0], "stoi") else {
+        return Err("nn.encode: expected a tokenizer map with 'stoi'".to_owned());
+    };
+    let table = stoi.borrow();
+    let mut ids = Vec::new();
+    for ch in text.chars() {
+        let text_ch = ch.to_string();
+        let Some(Value::Int(id)) = table.get(&Key::Str(text_ch.as_str().into())) else {
+            return Err(format!(
+                "nn.encode: unknown character {:?} (not in the tokenizer vocabulary)",
+                text_ch
+            ));
+        };
+        ids.push(Value::Int(*id));
+    }
+    Ok(Value::new_list(ids))
+}
+
+/// `nn.decode(tokenizer, ids)` → text.
+pub(crate) fn builtin_decode(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.decode() expects 2 arguments, got {}", args.len()));
+    }
+    let itos = tokenizer_itos("nn.decode", &args[0])?;
+    let Value::List(items) = &args[1] else {
+        return Err(format!("nn.decode: ids must be a list of ints, got {}", args[1].type_name()));
+    };
+    let mut out = String::new();
+    for (i, item) in items.borrow().iter().enumerate() {
+        let Value::Int(id) = item else {
+            return Err(format!("nn.decode: id at position {i} must be an int, got {}", item.type_name()));
+        };
+        if *id < 0 || *id as usize >= itos.len() {
+            return Err(format!(
+                "nn.decode: id {id} at position {i} is out of range (vocab size {})",
+                itos.len()
+            ));
+        }
+        out.push_str(&itos[*id as usize]);
+    }
+    Ok(Value::str(&out))
+}
+
+fn tokenizer_path(name: &str) -> Result<std::path::PathBuf, String> {
+    if !ai_model::is_valid_model_name(name) {
+        return Err(format!(
+            "invalid tokenizer name '{name}': use letters, digits, '_' or '-', starting with a letter or '_'"
+        ));
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot find the current directory: {e}"))?;
+    Ok(ModelStore::in_project(&cwd)
+        .root()
+        .join(format!("{name}.tokenizer.json")))
+}
+
+/// `nn.save_tokenizer(name, tokenizer)` → writes `.gloam/models/<name>.tokenizer.json`.
+pub(crate) fn builtin_save_tokenizer(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.save_tokenizer() expects 2 arguments, got {}", args.len()));
+    }
+    let Value::Str(name) = &args[0] else {
+        return Err(format!("nn.save_tokenizer: name must be a str, got {}", args[0].type_name()));
+    };
+    let itos = tokenizer_itos("nn.save_tokenizer", &args[1])?;
+    let path = tokenizer_path(name)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let json = AiJson::object(vec![
+        ("format", AiJson::str("gloam-tokenizer/1")),
+        ("itos", AiJson::Array(itos.iter().map(|t| AiJson::str(t)).collect())),
+    ]);
+    std::fs::write(&path, json.compact()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(Value::str(&path.display().to_string()))
+}
+
+/// `nn.load_tokenizer(name)` → tokenizer map.
+pub(crate) fn builtin_load_tokenizer(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.load_tokenizer() expects 1 argument, got {}", args.len()));
+    }
+    let Value::Str(name) = &args[0] else {
+        return Err(format!("nn.load_tokenizer: name must be a str, got {}", args[0].type_name()));
+    };
+    let path = tokenizer_path(name)?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("nn.load_tokenizer: cannot read {}: {e}", path.display()))?;
+    let json = AiJson::parse(&text).map_err(|e| format!("nn.load_tokenizer: {}: {e}", path.display()))?;
+    let format = json.get("format").and_then(AiJson::as_str).unwrap_or("");
+    if format != "gloam-tokenizer/1" {
+        return Err(format!("nn.load_tokenizer: {} has unsupported format '{format}'", path.display()));
+    }
+    let itos: Vec<String> = json
+        .get("itos")
+        .and_then(AiJson::as_array)
+        .ok_or_else(|| format!("nn.load_tokenizer: {} has no 'itos' list", path.display()))?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "nn.load_tokenizer: 'itos' must contain strings".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tokenizer_from_itos(itos))
+}
+
+// ---------------------------------------------------------------- safetensors models
+
+fn current_models_dir() -> Result<std::path::PathBuf, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot find the current directory: {e}"))?;
+    Ok(ModelStore::in_project(&cwd).root().to_path_buf())
+}
+
+struct ModelMeta {
+    features: Vec<String>,
+    classes: Vec<String>,
+    label: String,
+}
+
+fn parse_model_meta(caller: &str, meta: &Value) -> Result<ModelMeta, String> {
+    if !matches!(meta, Value::Map(_)) {
+        return Err(format!("{caller}: meta must be a map, got {}", meta.type_name()));
+    }
+    let string_list = |key: &str| -> Result<Vec<String>, String> {
+        match get_field(meta, key) {
+            Some(Value::List(items)) => items
+                .borrow()
+                .iter()
+                .map(|item| match item {
+                    Value::Str(s) => Ok(s.to_string()),
+                    other => Err(format!(
+                        "{caller}: meta '{key}' must contain strings, got {}",
+                        other.type_name()
+                    )),
+                })
+                .collect(),
+            Some(other) => Err(format!(
+                "{caller}: meta '{key}' must be a list of strings, got {}",
+                other.type_name()
+            )),
+            None => Err(format!("{caller}: meta needs '{key}'")),
+        }
+    };
+    let features = string_list("features")?;
+    let classes = string_list("classes")?;
+    let label = match get_field(meta, "label") {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => return Err(format!("{caller}: meta needs a 'label' string")),
+    };
+    Ok(ModelMeta {
+        features,
+        classes,
+        label,
+    })
+}
+
+fn layer_descriptor(
+    value: &Value,
+    path: &str,
+    tensors: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+) -> Result<AiJson, String> {
+    let Value::Map(map) = value else {
+        return Err(format!(
+            "nn.save_safetensors: expected a layer map, got {}",
+            value.type_name()
+        ));
+    };
+    let entries: Vec<(Key, Value)> = map
+        .borrow()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut fields = Vec::new();
+    for (key, field) in entries {
+        let key_text = match &key {
+            Key::Str(s) => s.to_string(),
+            Key::Int(n) => n.to_string(),
+            Key::Bool(b) => b.to_string(),
+        };
+        let child_path = if path.is_empty() {
+            key_text.clone()
+        } else {
+            format!("{path}.{key_text}")
+        };
+        match field {
+            Value::Tensor(t) => {
+                let shape: Vec<AiJson> = t.shape.iter().map(|d| AiJson::Int(*d as i64)).collect();
+                fields.push((
+                    key_text,
+                    AiJson::object(vec![
+                        ("__tensor__", AiJson::str(&child_path)),
+                        ("shape", AiJson::Array(shape)),
+                    ]),
+                ));
+                tensors.push((
+                    child_path,
+                    t.shape.clone(),
+                    t.values().into_iter().map(|x| x as f32).collect(),
+                ));
+            }
+            Value::Map(_) => {
+                let child = layer_descriptor(&field, &child_path, tensors)?;
+                fields.push((key_text, child));
+            }
+            other => {
+                let scalar = match other {
+                    Value::Int(n) => AiJson::Int(n),
+                    Value::Float(x) => AiJson::Float(x),
+                    Value::Bool(b) => AiJson::Bool(b),
+                    Value::Str(s) => AiJson::str(&*s),
+                    Value::Nil => AiJson::Null,
+                    other => {
+                        return Err(format!(
+                            "nn.save_safetensors: cannot store a {} (field '{key_text}')",
+                            other.type_name()
+                        ))
+                    }
+                };
+                fields.push((key_text, scalar));
+            }
+        }
+    }
+    Ok(AiJson::Object(fields))
+}
+
+fn write_safetensors_file(
+    path: &Path,
+    layers: &[Value],
+    features: &[String],
+    classes: &[String],
+    label: &str,
+    name: &str,
+) -> Result<(), String> {
+    let mut tensors = Vec::new();
+    let mut layer_jsons = Vec::with_capacity(layers.len());
+    for (i, layer) in layers.iter().enumerate() {
+        layer_jsons.push(layer_descriptor(layer, &format!("layer{i}"), &mut tensors)?);
+    }
+    let descriptor = AiJson::object(vec![
+        ("layers", AiJson::Array(layer_jsons)),
+        (
+            "features",
+            AiJson::Array(features.iter().map(|s| AiJson::str(s)).collect()),
+        ),
+        (
+            "classes",
+            AiJson::Array(classes.iter().map(|s| AiJson::str(s)).collect()),
+        ),
+        ("label", AiJson::str(label)),
+    ]);
+    let mut metadata = BTreeMap::new();
+    metadata.insert("gloam.format".to_owned(), "gloam-safetensors-model/1".to_owned());
+    metadata.insert("gloam.name".to_owned(), name.to_owned());
+    metadata.insert("gloam.model".to_owned(), descriptor.compact());
+    safetensors::write_bytes(path, &metadata, &tensors)
+}
+
+fn descriptor_to_value(
+    json: &AiJson,
+    tensors: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+) -> Result<Value, String> {
+    if let AiJson::Object(entries) = json {
+        if let Some(name) = json.get("__tensor__").and_then(AiJson::as_str) {
+            let (shape, data) = tensors
+                .get(name)
+                .ok_or_else(|| format!("nn.load_safetensors: missing tensor '{name}'"))?;
+            let values: Vec<f64> = data.iter().map(|x| *x as f64).collect();
+            return Ok(Value::Tensor(tensor::param(shape.clone(), values)?));
+        }
+        let mut map = BTreeMap::new();
+        for (key, value) in entries {
+            map.insert(Key::Str(key.as_str().into()), descriptor_to_value(value, tensors)?);
+        }
+        return Ok(Value::new_map(map));
+    }
+    match json {
+        AiJson::Int(n) => Ok(Value::Int(*n)),
+        AiJson::Float(x) => Ok(Value::Float(*x)),
+        AiJson::Bool(b) => Ok(Value::Bool(*b)),
+        AiJson::Str(s) => Ok(Value::str(s)),
+        AiJson::Null => Ok(Value::Nil),
+        AiJson::Array(_) => Err("nn.load_safetensors: unexpected array in a layer descriptor".to_owned()),
+        AiJson::Object(_) => unreachable!("objects return above"),
+    }
+}
+
+fn descriptor_strings(json: &AiJson, key: &str) -> Result<Vec<String>, String> {
+    json.get(key)
+        .and_then(AiJson::as_array)
+        .ok_or_else(|| format!("nn.load_safetensors: descriptor missing '{key}'"))?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("nn.load_safetensors: '{key}' must contain strings"))
+        })
+        .collect()
+}
+
+/// `nn.save_safetensors(name, model, meta)` → writes `.gloam/models/<name>.safetensors`.
+/// Unlike `nn.save` this stores any layer kind (conv2d, transformer_block, ...), with
+/// the layer structure and metadata in the safetensors `__metadata__` section.
+pub(crate) fn builtin_save_safetensors(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 3 {
+        return Err(format!(
+            "nn.save_safetensors() expects 3 arguments, got {}",
+            args.len()
+        ));
+    }
+    let caller = "nn.save_safetensors";
+    let Value::Str(name) = &args[0] else {
+        return Err(format!("{caller}: name must be a str, got {}", args[0].type_name()));
+    };
+    if !ai_model::is_valid_model_name(name) {
+        return Err(format!("{caller}: invalid model name '{name}'"));
+    }
+    let model = &args[1];
+    let layers_value: Vec<Value> = match kind_of(caller, model)?.as_str() {
+        "sequential" => match get_field(model, "layers") {
+            Some(Value::List(items)) => items.borrow().clone(),
+            _ => return Err(format!("{caller}: sequential model has no 'layers' list")),
+        },
+        _ => vec![model.clone()],
+    };
+    let meta = parse_model_meta(caller, &args[2])?;
+    let path = current_models_dir()?.join(format!("{name}.safetensors"));
+    write_safetensors_file(&path, &layers_value, &meta.features, &meta.classes, &meta.label, name)?;
+    Ok(Value::str(&path.display().to_string()))
+}
+
+/// `nn.load_safetensors(name)` → a sequential model map (parameters require grad).
+pub(crate) fn builtin_load_safetensors(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.load_safetensors() expects 1 argument, got {}", args.len()));
+    }
+    let Value::Str(name) = &args[0] else {
+        return Err(format!("nn.load_safetensors: name must be a str, got {}", args[0].type_name()));
+    };
+    if !ai_model::is_valid_model_name(name) {
+        return Err(format!("nn.load_safetensors: invalid model name '{name}'"));
+    }
+    let path = current_models_dir()?.join(format!("{name}.safetensors"));
+    let file = safetensors::read_file(&path)?;
+    let descriptor_text = file
+        .metadata
+        .get("gloam.model")
+        .ok_or_else(|| format!("nn.load_safetensors: {} has no 'gloam.model' metadata", path.display()))?;
+    let descriptor = AiJson::parse(descriptor_text)
+        .map_err(|e| format!("nn.load_safetensors: bad metadata in {}: {e}", path.display()))?;
+    let layer_items = descriptor
+        .get("layers")
+        .and_then(AiJson::as_array)
+        .ok_or("nn.load_safetensors: descriptor missing 'layers'")?;
+    let features = descriptor_strings(&descriptor, "features")?;
+    let classes = descriptor_strings(&descriptor, "classes")?;
+    let label = descriptor
+        .get("label")
+        .and_then(AiJson::as_str)
+        .ok_or("nn.load_safetensors: descriptor missing 'label'")?;
+    let lookup: BTreeMap<String, (Vec<usize>, Vec<f32>)> = file
+        .tensors
+        .iter()
+        .map(|(name, shape, data)| (name.clone(), (shape.clone(), data.clone())))
+        .collect();
+    let mut layers = Vec::with_capacity(layer_items.len());
+    for item in layer_items {
+        layers.push(descriptor_to_value(item, &lookup)?);
+    }
+    Ok(map_of(vec![
+        ("kind", Value::str("sequential")),
+        ("layers", Value::new_list(layers)),
+        ("features", Value::new_list(features.iter().map(|f| Value::str(f)).collect())),
+        ("classes", Value::new_list(classes.iter().map(|c| Value::str(c)).collect())),
+        ("label", Value::str(label)),
+    ]))
+}
+
+/// Write a JSON-store model (`train.fit` / `nn.save`) as a safetensors file that
+/// `nn.load_safetensors` can read back. Used by `gloam model export`.
+pub fn export_model_to_safetensors(model: &ai_model::Model, path: &Path) -> Result<(), String> {
+    let mut layers: Vec<Value> = Vec::new();
+    for (index, layer) in model.layers.iter().enumerate() {
+        if index > 0 {
+            layers.push(map_of(vec![("kind", Value::str(model.activation.as_str()))]));
+        }
+        let w = tensor::constant(vec![layer.outputs, layer.inputs], layer.weights.clone())?;
+        let b = tensor::constant(vec![layer.outputs], layer.bias.clone())?;
+        layers.push(map_of(vec![
+            ("kind", Value::str("linear")),
+            ("inputs", Value::Int(layer.inputs as i64)),
+            ("outputs", Value::Int(layer.outputs as i64)),
+            ("w", Value::Tensor(w)),
+            ("b", Value::Tensor(b)),
+        ]));
+    }
+    write_safetensors_file(path, &layers, &model.features, &model.classes, &model.label, &model.name)
+}
+
 /// `std/nn` module source. Method syntax `nn.linear(a, b)` is sugar for
 /// `linear(nn, a, b)`, so every function ignores its `_nn` receiver.
 pub const STD_NN: &str = r#"
@@ -1007,6 +1936,23 @@ fn select(_nn: any, x: Tensor, y: Tensor, indices: [int]) -> any => __nn_select(
 fn randperm(_nn: any, n: int, seed: int) -> [int] => __nn_randperm(n, seed);
 fn save(_nn: any, name: str, model: any, meta: any) -> any => __nn_save(name, model, meta);
 fn load(_nn: any, name: str) -> any => __nn_load(name);
+fn gelu(_nn: any, t: Tensor) -> Tensor => __nn_gelu(t);
+fn flatten(_nn: any, t: Tensor) -> Tensor => __nn_flatten(t);
+fn layer_norm(_nn: any, d_model: int) -> any => __nn_layer_norm(d_model);
+fn embedding(_nn: any, vocab: int, dim: int) -> any => __nn_embedding(vocab, dim);
+fn attention(_nn: any, d_model: int, heads: int, causal: bool) -> any => __nn_attention(d_model, heads, causal);
+fn transformer_block(_nn: any, d_model: int, heads: int, ff: int, causal: bool) -> any => __nn_transformer_block(d_model, heads, ff, causal);
+fn conv2d(_nn: any, in_channels: int, out_channels: int, kernel: int) -> any => __nn_conv2d(in_channels, out_channels, kernel);
+fn dropout(_nn: any, p: float) -> any => __nn_dropout(p);
+fn train(_nn: any, model: any) -> any => __nn_train(model);
+fn eval(_nn: any, model: any) -> any => __nn_eval(model);
+fn tokenizer(_nn: any, texts: [str]) -> any => __nn_tokenizer(texts);
+fn encode(_nn: any, tok: any, text: str) -> [int] => __nn_encode(tok, text);
+fn decode(_nn: any, tok: any, ids: [int]) -> str => __nn_decode(tok, ids);
+fn save_tokenizer(_nn: any, name: str, tok: any) -> str => __nn_save_tokenizer(name, tok);
+fn load_tokenizer(_nn: any, name: str) -> any => __nn_load_tokenizer(name);
+fn save_safetensors(_nn: any, name: str, model: any, meta: any) -> str => __nn_save_safetensors(name, model, meta);
+fn load_safetensors(_nn: any, name: str) -> any => __nn_load_safetensors(name);
 let nn = {};
 "#;
 

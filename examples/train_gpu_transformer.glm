@@ -1,0 +1,31 @@
+// GPU 上的 Transformer block 训练示例（需要带 CUDA 的 exe：scripts\build_cuda.bat）
+// embedding + causal transformer_block + flatten + dense，反向传播与 AdamW 都在 GPU 上
+import "std/gpu";
+
+print("CUDA:", gpu.available());
+if !gpu.available() {
+    print("this exe was built without CUDA (use --features cuda)");
+} else {
+    gpu.set_seed(11);
+    let net = gpu.net([
+        gpu.embed(8, 8),
+        gpu.block(8, 2, 16, true),   // d_model=8, heads=2, ff=16, causal
+        "flatten",
+        gpu.dense(32, 4),
+    ]);
+    let params = gpu.trainable(net);
+    print("trainable tensors:", len(params));
+
+    let seq = gpu.from_list([[1.0, 2.0, 3.0, 4.0], [0.0, 5.0, 1.0, 2.0]]);
+    let targets = gpu.from_list([0.0, 3.0]);
+    let opt = gpu.opt_adamw(params, 0.01, 0.0001);
+    let before = gpu.value(gpu.loss(gpu.fwd(net, seq), targets));
+    for i in 0..10 {
+        let loss = gpu.loss(gpu.fwd(net, seq), targets);
+        gpu.update(opt, loss);
+    }
+    let logits = gpu.fwd(net, seq);
+    let after = gpu.loss(logits, targets);
+    print("logits:", gpu.dims(logits));
+    print("loss:", before, "->", gpu.value(after), "score:", gpu.score(logits, targets));
+}
