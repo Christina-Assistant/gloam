@@ -145,12 +145,15 @@ sleep(10ms);
 ```
 let name = "Gloam";
 print(f"hello {name}, 1 + 2 = {1 + 2}");   // f"..." 插值
+print(f"{3.14159:.2f} {7:03d} {7:+d} {255:x} {0.5:.1%}");  // 格式说明：[[填充]对齐][符号][0][宽度][.精度][f|e|g|d|x|X|s|%]
 "a,b".split(",");  " x ".trim();  "abc".starts_with("a");
 "audio_umd".replace("_", "-");     contains("hello", "ell");
 "Audio.log".ends_with(".log");  "Audio".upper();  "Audio".lower();
 "héllo".find("l");  "hello"[1..4];  "abc".chars();  "ab".repeat(3);
 ["a", "b"].join("-");  "A".ord();  chr(0x4e2d);
 ```
+
+> `import "std/nn"` / `"std/gpu"` / `"std/train"` / `"std/ai"` 的 `nn.xxx(...)` 调用会被编译期解析到模块私有符号，不同标准库模块可以同名、局部变量也不会遮蔽模块函数（例如 `let shape = 1` 之后仍可正常调用 `nn.shape(x)`）。未定义变量、结构体字段和模块方法会给出 "did you mean ..." 建议。
 
 注释支持 `//`、`/* ... */`，首行可写 `#!` shebang。标识符和字符串支持 Unicode（例如 `let 总数 = 1;`）。
 

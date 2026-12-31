@@ -459,13 +459,13 @@ pub(crate) fn builtin_vote(args: &[Value]) -> Result<Value, String> {
 /// sugar for `ask(ai, x)`, so the module defines top-level functions that ignore
 /// the receiver.
 pub const STD_AI: &str = r#"
-fn ask(_ai: any, prompt: str) -> str => __ai_ask(prompt);
-fn classify(_ai: any, text: str, labels: [str]) -> str => __ai_classify(text, labels, "classify");
-fn classify_as(_ai: any, text: str, labels: [str], task: str) -> str => __ai_classify(text, labels, task);
-fn extract(_ai: any, text: str, schema: any) -> any => __ai_extract(text, schema, "extract");
-fn extract_as(_ai: any, text: str, schema: any, task: str) -> any => __ai_extract(text, schema, task);
-fn judge(_ai: any, criteria: str, reply: str) -> bool => __ai_judge(criteria, reply);
-fn vote(_ai: any, prompt: str, n: int) -> str => __ai_vote(prompt, n);
+fn __std_ai_ask(_ai: any, prompt: str) -> str => __ai_ask(prompt);
+fn __std_ai_classify(_ai: any, text: str, labels: [str]) -> str => __ai_classify(text, labels, "classify");
+fn __std_ai_classify_as(_ai: any, text: str, labels: [str], task: str) -> str => __ai_classify(text, labels, task);
+fn __std_ai_extract(_ai: any, text: str, schema: any) -> any => __ai_extract(text, schema, "extract");
+fn __std_ai_extract_as(_ai: any, text: str, schema: any, task: str) -> any => __ai_extract(text, schema, task);
+fn __std_ai_judge(_ai: any, criteria: str, reply: str) -> bool => __ai_judge(criteria, reply);
+fn __std_ai_vote(_ai: any, prompt: str, n: int) -> str => __ai_vote(prompt, n);
 let ai = {};
 "#;
 

@@ -128,6 +128,40 @@ fn str_expr(text: &str, span: Span) -> Expr {
     }
 }
 
+
+/// Split the inside of an f-string hole into `(expression, format_spec)`. A `:` at
+/// nesting depth zero outside of string literals starts the format spec, so slices
+/// like `xs[1:3]` and maps inside the expression are left untouched.
+fn split_format_spec(code: &str) -> (String, Option<String>) {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, ch) in code.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ':' if depth == 0 => {
+                let expr = code[..i].trim().to_string();
+                let spec = code[i + 1..].trim().to_string();
+                return (expr, Some(spec));
+            }
+            _ => {}
+        }
+    }
+    (code.trim().to_string(), None)
+}
+
 fn builtin_call(name: &str, args: Vec<Expr>, span: Span) -> ExprKind {
     ExprKind::Call {
         callee: Box::new(ident_expr(name, span)),
@@ -512,11 +546,13 @@ impl Parser {
                     if !text.is_empty() {
                         parts.push(str_expr(&std::mem::take(&mut text), span));
                     }
-                    let value = self.parse_fragment(&code, span)?;
-                    parts.push(Expr {
-                        kind: builtin_call("@str", vec![value], span),
-                        span,
-                    });
+                    let (expr_text, spec) = split_format_spec(&code);
+                    let value = self.parse_fragment(&expr_text, span)?;
+                    let kind = match spec {
+                        Some(spec) => builtin_call("@fmt", vec![value, str_expr(&spec, span)], span),
+                        None => builtin_call("@str", vec![value], span),
+                    };
+                    parts.push(Expr { kind, span });
                 }
                 '}' => {
                     let msg = "unmatched '}' in f-string (write '}}' for a literal one)";
@@ -1416,12 +1452,23 @@ impl Parser {
             } else if self.eat(&Token::Dot) {
                 let (name, name_span) = self.expect_ident()?;
                 let (kind, end) = if self.eat(&Token::LParen) {
-                    // `recv.name(a, b)` is `name(recv, a, b)`.
+                    // `recv.name(a, b)` is `name(recv, a, b)`. Calls on the standard
+                    // module objects (`nn`, `gpu`, `train`, `ai`) are redirected to a
+                    // module-private symbol so they never collide with each other or
+                    // with local variables of the same name.
                     let rest = self.parse_list_of(&Token::RParen, Self::parse_expr)?;
                     let end = self.prev_span();
+                    let callee_name = match &expr.kind {
+                        ExprKind::Ident { name: recv, .. }
+                            if matches!(recv.as_str(), "ai" | "train" | "nn" | "gpu") =>
+                        {
+                            format!("__std_{recv}_{name}")
+                        }
+                        _ => name,
+                    };
                     let callee = Expr {
                         kind: ExprKind::Ident {
-                            name,
+                            name: callee_name,
                             slot: Cell::new(Slot::UNRESOLVED),
                         },
                         span: name_span,

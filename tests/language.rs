@@ -115,3 +115,72 @@ fn existing_semantics_still_hold() {
     assert_eq!(eval("1s + 500ms"), "1500");
     assert_eq!(eval("[1, 2, 3].map(fn(x) => x * 2)"), "[2, 4, 6]");
 }
+
+#[test]
+fn std_modules_have_isolated_names_and_locals_do_not_shadow_them() {
+    // Locals named like std functions (`shape`, `params`, `loss`) must not break
+    // `nn.shape(...)`, and `std/nn` + `std/train` can be imported together.
+    let src = r#"
+import "std/nn";
+import "std/train";
+let shape = "local";
+let params = [1, 2];
+let loss = 3;
+let x = nn.zeros([2, 3]);
+nn.shape(x)
+"#;
+    assert_eq!(eval(src), "[2, 3]");
+    // `train.params` is kept as an alias of `train.weights`.
+    let dir = std::env::temp_dir().join(format!("gloam-shadow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = "a,b,species\n0.0,0.0,left\n0.1,0.1,left\n5.0,5.0,right\n5.1,5.1,right\n";
+    std::fs::write(dir.join("data.csv"), rows).unwrap();
+    let script = r#"
+import "std/train";
+let rows = read_csv("data.csv");
+let params = "local";
+let model = train.fit("m", rows, {"label": "species", "hidden": [4], "epochs": 5, "lr": 0.05, "seed": 1});
+print(len(train.params("m")["layers"]), len(train.weights("m")["layers"]), len(train.layer_params("m", 0)["layers"]));
+"#;
+    std::fs::write(dir.join("s.glm"), script).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gloam"))
+        .arg("s.glm")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "2 2 1\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fstring_format_specs() {
+    let src = r#"
+let x = 3.14159;
+let n = 7;
+let s = "hi";
+let neg = -2.5;
+f"[{x:.2f}][{n:03d}][{n:+d}][{n:x}][{s:>5}][{x:8.3f}][{neg:06.1f}][{x:.1%}]"
+"#;
+    assert_eq!(
+        eval(src),
+        "\"[3.14][007][+7][7][   hi][   3.142][-002.5][314.2%]\""
+    );
+    assert!(eval_err(r#"f"{1.5:d}""#).contains("cannot format float"));
+    assert!(eval_err(r#"let s = "a"; f"{s:.2f}""#).contains("cannot format"));
+}
+
+#[test]
+fn diagnostics_suggest_near_matches() {
+    let err = eval_err("let total = 1;\nprint(totl);\n");
+    assert!(err.contains("undefined variable 'totl'") && err.contains("did you mean 'total'"), "{err}");
+    let err = eval_err("import \"std/nn\";\nnn.forwardr(1, 2);\n");
+    assert!(err.contains("module 'nn' has no function 'forwardr'") && err.contains("nn.forward"), "{err}");
+    let err = eval_err("struct P { x: int, y: int }\nlet p = P(1, 2);\nprint(p.z);\n");
+    assert!(err.contains("struct 'P' has no field 'z'") && err.contains("did you mean"), "{err}");
+}

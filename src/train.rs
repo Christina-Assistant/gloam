@@ -499,13 +499,13 @@ pub(crate) fn builtin_predict(args: &[Value]) -> Result<Value, String> {
 /// `train.start(n, c)` is sugar for `start(train, n, c)`, so the module defines
 /// top-level functions that ignore the receiver.
 pub const STD_TRAIN: &str = r#"
-fn start(_train: any, name: str, config: any) -> any => __train_start(name, config);
-fn exec(_train: any, exp: any, command: str, args: [str]) -> any => __train_exec(exp["dir"], command, args);
-fn metric(_train: any, exp: any, step: int, name: str, value: any) -> nil => __train_metric(exp["dir"], step, name, value);
-fn finish(_train: any, exp: any, result: any) -> nil => __train_finish(exp["dir"], result);
-fn metrics(_train: any, exp: any) -> [any] => read_jsonl(exp["metrics_path"]);
-fn runs(_train: any) -> [any] => __train_runs();
-fn run(_train: any, name: str, config: any, command: str, args: [str]) -> any {
+fn __std_train_start(_train: any, name: str, config: any) -> any => __train_start(name, config);
+fn __std_train_exec(_train: any, exp: any, command: str, args: [str]) -> any => __train_exec(exp["dir"], command, args);
+fn __std_train_metric(_train: any, exp: any, step: int, name: str, value: any) -> nil => __train_metric(exp["dir"], step, name, value);
+fn __std_train_finish(_train: any, exp: any, result: any) -> nil => __train_finish(exp["dir"], result);
+fn __std_train_metrics(_train: any, exp: any) -> [any] => read_jsonl(exp["metrics_path"]);
+fn __std_train_runs(_train: any) -> [any] => __train_runs();
+fn __std_train_run(_train: any, name: str, config: any, command: str, args: [str]) -> any {
     let exp = __train_start(name, config);
     let r = __train_exec(exp["dir"], command, args);
     __train_finish(exp["dir"], {"exit_code": r["code"]});
@@ -513,12 +513,15 @@ fn run(_train: any, name: str, config: any, command: str, args: [str]) -> any {
 }
 // In-process MLP classifier training on tables (`read_csv` rows); models are saved
 // under .gloam/models/<name>.json.
-fn fit(_train: any, name: str, rows: [any], config: any) -> any => __train_fit(name, rows, config);
-fn models(_train: any) -> [any] => __train_models();
-fn model(_train: any, name: str) -> any => __train_model(name);
-fn weights(_train: any, name: str) -> any => __train_weights(name, -1);
-fn layer_weights(_train: any, name: str, index: int) -> any => __train_weights(name, index);
-fn predict(_train: any, name: str, row: any) -> any => __train_predict(name, row);
+fn __std_train_fit(_train: any, name: str, rows: [any], config: any) -> any => __train_fit(name, rows, config);
+fn __std_train_models(_train: any) -> [any] => __train_models();
+fn __std_train_model(_train: any, name: str) -> any => __train_model(name);
+fn __std_train_weights(_train: any, name: str) -> any => __train_weights(name, -1);
+// Backwards-compatible aliases from when `weights` was called `params`.
+fn __std_train_params(_train: any, name: str) -> any => __train_weights(name, -1);
+fn __std_train_layer_params(_train: any, name: str, index: int) -> any => __train_weights(name, index);
+fn __std_train_layer_weights(_train: any, name: str, index: int) -> any => __train_weights(name, index);
+fn __std_train_predict(_train: any, name: str, row: any) -> any => __train_predict(name, row);
 let train = {};
 "#;
 

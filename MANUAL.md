@@ -257,7 +257,7 @@ nn.save("iris_mlp_script", net, {"features": ["sepal_length", "sepal_width", "pe
 - Dropout：`nn.dropout(0.1)`，训练前 `nn.train(net)`，评估/预测前 `nn.eval(net)`
 - 分词：`nn.tokenizer(["文本"])` 建字符级词表，`nn.encode(tok, text)` / `nn.decode(tok, ids)`，`nn.save_tokenizer(名字, tok)` / `nn.load_tokenizer(名字)`
 - safetensors：`nn.save_safetensors(名字, net, meta)` / `nn.load_safetensors(名字)`（支持任意层结构）；`gloam model export <名字> [--out 文件]` 把已保存的模型导出为 `.safetensors`
-- 提示：用 `nn.params(...)` 这类方法调用时，避免把局部变量取名成 `params` / `step` 等同名函数，否则会遮蔽模块函数
+- 提示：`nn.xxx(...)`、`gpu.xxx(...)`、`train.xxx(...)`、`ai.xxx(...)` 这类标准库调用不会被同名局部变量遮蔽（`let loss = 1` 后仍可调用 `gpu.loss(...)`）；f-string 支持格式说明，如 `f"{loss:.4f}"`、`f"{epoch:03d}"`、`f"{name:>8}"`
 
 ### GPU（可选）
 

@@ -94,6 +94,7 @@ pub const NATIVES: &[Native] = &[
     // `@` cannot appear in a Gloam identifier, so user code cannot shadow these.
     Native { name: "@ms", f: as_duration },
     Native { name: "@str", f: to_str },
+    Native { name: "@fmt", f: format_value },
     // Placeholders: the prelude replaces them, since natives cannot call closures.
     Native { name: "map", f: from_prelude },
     Native { name: "filter", f: from_prelude },
@@ -331,6 +332,215 @@ fn type_of(args: &[Value]) -> Result<Value, String> {
 fn to_str(args: &[Value]) -> Result<Value, String> {
     arity("str", args, 1)?;
     Ok(Value::Str(args[0].to_string().into()))
+}
+
+fn format_value(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("@fmt expects 2 arguments, got {}", args.len()));
+    }
+    let Value::Str(spec) = &args[1] else {
+        return Err(format!("@fmt: format spec must be a str, got {}", args[1].type_name()));
+    };
+    Ok(Value::str(&format_with_spec(&args[0], spec)?))
+}
+
+#[derive(Default)]
+struct FormatSpec {
+    fill: Option<char>,
+    align: Option<char>,
+    sign: Option<char>,
+    width: Option<usize>,
+    precision: Option<usize>,
+    kind: Option<char>,
+}
+
+fn parse_format_spec(spec: &str) -> Result<FormatSpec, String> {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut i = 0;
+    let mut out = FormatSpec::default();
+    if chars.len() >= 2 && matches!(chars[1], '<' | '>' | '^') {
+        out.fill = Some(chars[0]);
+        out.align = Some(chars[1]);
+        i = 2;
+    } else if i < chars.len() && matches!(chars[i], '<' | '>' | '^') {
+        out.align = Some(chars[i]);
+        i += 1;
+    }
+    if i < chars.len() && matches!(chars[i], '+' | '-' | ' ') {
+        out.sign = Some(chars[i]);
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '0' {
+        if out.fill.is_none() {
+            out.fill = Some('0');
+        }
+        if out.align.is_none() {
+            out.align = Some('>');
+        }
+        i += 1;
+    }
+    let start = i;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > start {
+        let text: String = chars[start..i].iter().collect();
+        out.width = Some(text.parse().map_err(|_| format!("invalid format spec '{spec}'"))?);
+    }
+    if i < chars.len() && chars[i] == '.' {
+        i += 1;
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return Err(format!("invalid format spec '{spec}': '.' needs digits"));
+        }
+        let text: String = chars[start..i].iter().collect();
+        out.precision = Some(text.parse().map_err(|_| format!("invalid format spec '{spec}'"))?);
+    }
+    if i < chars.len() {
+        let kind = chars[i];
+        if "fFeEgGdsxX%".contains(kind) {
+            out.kind = Some(kind);
+            i += 1;
+        } else {
+            return Err(format!("invalid format spec '{spec}': unexpected '{kind}'"));
+        }
+    }
+    if i != chars.len() {
+        return Err(format!("invalid format spec '{spec}'"));
+    }
+    Ok(out)
+}
+
+fn format_exp(x: f64, precision: usize, upper: bool) -> String {
+    let text = format!("{:.*e}", precision, x);
+    if upper {
+        text.to_uppercase()
+    } else {
+        text
+    }
+}
+
+fn format_general(x: f64, precision: usize, upper: bool) -> String {
+    let abs = x.abs();
+    let text = if abs != 0.0 && (abs < 1e-4 || abs >= 10f64.powi(precision as i32)) {
+        format_exp(x, precision.saturating_sub(1), upper)
+    } else {
+        format!("{:.*}", precision, x)
+    };
+    if upper {
+        text.to_uppercase()
+    } else {
+        text
+    }
+}
+
+fn format_with_spec(value: &Value, spec: &str) -> Result<String, String> {
+    let s = parse_format_spec(spec)?;
+    let mut numeric = false;
+    let mut raw: String = match (&s.kind, value) {
+        (Some('s'), Value::Str(text)) => text.to_string(),
+        (Some('s'), other) => other.to_string(),
+        (None, Value::Str(text)) => {
+            if s.precision.is_some() {
+                return Err(format!("precision is not allowed for str with spec '{spec}'"));
+            }
+            text.to_string()
+        }
+        (None, Value::Bool(b)) => b.to_string(),
+        (None, Value::Nil) => "nil".to_owned(),
+        (None, Value::Int(n)) if s.precision.is_none() => {
+            numeric = true;
+            n.to_string()
+        }
+        (None, Value::Float(x)) if s.precision.is_none() => {
+            numeric = true;
+            crate::value::format_float(*x)
+        }
+        (None, Value::Float(x)) => {
+            numeric = true;
+            format!("{:.*}", s.precision.unwrap_or(6), x)
+        }
+        (kind, Value::Int(n)) => {
+            numeric = true;
+            match kind.unwrap_or('d') {
+                'd' => n.to_string(),
+                'x' => format!("{:x}", n),
+                'X' => format!("{:X}", n),
+                'f' | 'F' => format!("{:.*}", s.precision.unwrap_or(6), *n as f64),
+                'e' => format_exp(*n as f64, s.precision.unwrap_or(6), false),
+                'E' => format_exp(*n as f64, s.precision.unwrap_or(6), true),
+                'g' => format_general(*n as f64, s.precision.unwrap_or(6), false),
+                'G' => format_general(*n as f64, s.precision.unwrap_or(6), true),
+                '%' => format!("{:.*}%", s.precision.unwrap_or(6), *n as f64 * 100.0),
+                other => return Err(format!("invalid format type '{other}' for int")),
+            }
+        }
+        (kind, Value::Float(x)) => {
+            numeric = true;
+            match kind.unwrap_or('f') {
+                'f' | 'F' => format!("{:.*}", s.precision.unwrap_or(6), x),
+                'e' => format_exp(*x, s.precision.unwrap_or(6), false),
+                'E' => format_exp(*x, s.precision.unwrap_or(6), true),
+                'g' => format_general(*x, s.precision.unwrap_or(6), false),
+                'G' => format_general(*x, s.precision.unwrap_or(6), true),
+                '%' => format!("{:.*}%", s.precision.unwrap_or(6), x * 100.0),
+                'd' => return Err(format!("cannot format float with spec '{spec}'")),
+                other => return Err(format!("invalid format type '{other}' for float")),
+            }
+        }
+        (kind, other) => {
+            if kind.is_some() || s.precision.is_some() {
+                return Err(format!(
+                    "cannot format {} with spec '{spec}'",
+                    other.type_name()
+                ));
+            }
+            other.to_string()
+        }
+    };
+    if numeric && !raw.starts_with('-') {
+        match s.sign {
+            Some('+') => raw = format!("+{raw}"),
+            Some(' ') => raw = format!(" {raw}"),
+            _ => {}
+        }
+    }
+    let len = raw.chars().count();
+    let width = s.width.unwrap_or(0);
+    if len >= width {
+        return Ok(raw);
+    }
+    let pad = width - len;
+    let fill = s.fill.unwrap_or(' ');
+    let align = s.align.unwrap_or(if numeric { '>' } else { '<' });
+    Ok(match align {
+        '<' => format!("{raw}{}", fill.to_string().repeat(pad)),
+        '^' => {
+            let left = pad / 2;
+            let right = pad - left;
+            format!(
+                "{}{raw}{}",
+                fill.to_string().repeat(left),
+                fill.to_string().repeat(right)
+            )
+        }
+        _ => {
+            if fill == '0' && numeric {
+                if let Some(rest) = raw.strip_prefix('-') {
+                    format!("-{}{rest}", "0".repeat(pad))
+                } else if let Some(rest) = raw.strip_prefix('+') {
+                    format!("+{}{rest}", "0".repeat(pad))
+                } else {
+                    format!("{}{raw}", "0".repeat(pad))
+                }
+            } else {
+                format!("{}{raw}", fill.to_string().repeat(pad))
+            }
+        }
+    })
 }
 
 fn to_float(args: &[Value]) -> Result<Value, String> {
@@ -1323,6 +1533,11 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
             Ok(Type::Any)
         }
         "@str" => Ok(Type::Str),
+        "@fmt" => {
+            arity(2)?;
+            string(1)?;
+            Ok(Type::Str)
+        }
         "print" => Ok(Type::Nil),
         "args" => {
             arity(0)?;

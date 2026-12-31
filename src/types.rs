@@ -55,6 +55,93 @@ impl TypeEnv {
     pub fn get(&self, name: &str) -> Option<&Type> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
+
+    /// Every visible name (innermost first, duplicates removed) for suggestions.
+    pub fn visible_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for scope in self.scopes.iter().rev() {
+            for name in scope.keys() {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Levenshtein distance on characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().flat_map(char::to_lowercase).collect();
+    let b: Vec<char> = b.chars().flat_map(char::to_lowercase).collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Closest candidate within a small edit distance (or a shared prefix of length >= 3).
+fn suggest_name<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let len = name.chars().count();
+    let max_d = (len / 3).clamp(1, 3);
+    let mut best: Option<(usize, String)> = None;
+    for cand in candidates {
+        if cand == name || cand.is_empty() {
+            continue;
+        }
+        let d = edit_distance(name, cand);
+        let prefix = len >= 3 && (cand.starts_with(name) || name.starts_with(cand));
+        if d <= max_d || prefix {
+            let better = match &best {
+                None => true,
+                Some((bd, bs)) => d < *bd || (d == *bd && cand < bs.as_str()),
+            };
+            if better {
+                best = Some((d, cand.to_string()));
+            }
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+/// Recognize parser-mangled std module calls: `__std_nn_forward` -> ("nn", "forward").
+fn std_module_method(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("__std_")?;
+    let (module, method) = rest.split_once('_')?;
+    if matches!(module, "ai" | "train" | "nn" | "gpu") && !method.is_empty() {
+        Some((module, method))
+    } else {
+        None
+    }
+}
+
+fn undefined_message(name: &str, tenv: &TypeEnv) -> String {
+    if let Some((module, method)) = std_module_method(name) {
+        let prefix = format!("__std_{module}_");
+        let methods: Vec<String> = tenv
+            .visible_names()
+            .into_iter()
+            .filter_map(|n| n.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        return match suggest_name(method, methods.iter().map(String::as_str)) {
+            Some(found) => format!(
+                "module '{module}' has no function '{method}' (did you mean '{module}.{found}'?)"
+            ),
+            None => format!("module '{module}' has no function '{method}'"),
+        };
+    }
+    let names = tenv.visible_names();
+    match suggest_name(name, names.iter().map(String::as_str)) {
+        Some(found) => format!("undefined variable '{name}' (did you mean '{found}'?)"),
+        None => format!("undefined variable '{name}'"),
+    }
 }
 
 /// Check a program; returns the type of its last statement.
@@ -252,7 +339,7 @@ pub fn check_stmt(stmt: &Stmt, tenv: &mut TypeEnv) -> Result<Type, Error> {
                 ExprKind::Ident { name, .. } => (
                     tenv.get(name)
                         .cloned()
-                        .ok_or_else(|| Error::ty(target.span, format!("undefined variable '{name}'")))?,
+                        .ok_or_else(|| Error::ty(target.span, undefined_message(name, tenv)))?,
                     format!("'{name}'"),
                 ),
                 ExprKind::Index { target: base, .. } => {
@@ -400,7 +487,7 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
         ExprKind::Ident { name, .. } => tenv
             .get(name)
             .cloned()
-            .ok_or_else(|| Error::ty(span, format!("undefined variable '{name}'"))),
+            .ok_or_else(|| Error::ty(span, undefined_message(name, tenv))),
         ExprKind::List(items) => {
             let mut types = Vec::with_capacity(items.len());
             for item in items {
@@ -443,7 +530,16 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
                         .iter()
                         .find(|(n, _)| n.as_str() == &**field)
                         .map(|(_, ty)| ty.clone())
-                        .ok_or_else(|| Error::ty(index.span, format!("struct '{name}' has no field '{field}'")))
+                        .ok_or_else(|| {
+                            let fields: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+                            let msg = match suggest_name(&field, fields) {
+                                Some(found) => format!(
+                                    "struct '{name}' has no field '{field}' (did you mean '{found}'?)"
+                                ),
+                                None => format!("struct '{name}' has no field '{field}'"),
+                            };
+                            Error::ty(index.span, msg)
+                        })
                 }
                 Type::EnumNs(name) => {
                     let Some(TypeDef::Enum(variants)) = tenv.types.get(&name) else {
@@ -456,7 +552,14 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
                     if variants.iter().any(|v| v.as_str() == &**variant) {
                         Ok(Type::Named(name))
                     } else {
-                        Err(Error::ty(index.span, format!("enum '{name}' has no variant '{variant}'")))
+                        let variants: Vec<&str> = variants.iter().map(String::as_str).collect();
+                        let msg = match suggest_name(&variant, variants) {
+                            Some(found) => format!(
+                                "enum '{name}' has no variant '{variant}' (did you mean '{found}'?)"
+                            ),
+                            None => format!("enum '{name}' has no variant '{variant}'"),
+                        };
+                        Err(Error::ty(index.span, msg))
                     }
                 }
                 Type::List(elem) => need(&Type::Int).map(|_| *elem),
