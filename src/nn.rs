@@ -23,14 +23,32 @@ use gloam_ai::model::{
     ModelStore,
 };
 use gloam_ai::safetensors;
-use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 
 thread_local! {
     /// Parameter initialisation seed; deterministic by default (`nn.seed(n)` resets it).
     static RNG: Cell<u64> = const { Cell::new(0x5EED_1234_ABCD_0001) };
+    /// Causal attention masks `[t, t]`, constant across calls.
+    static MASK_CACHE: RefCell<HashMap<usize, TensorRef>> = RefCell::new(HashMap::new());
+}
+
+/// The `[t, t]` additive causal mask (`-1e9` above the diagonal, constant).
+fn causal_mask(t: usize) -> Result<TensorRef, String> {
+    if let Some(hit) = MASK_CACHE.with(|cache| cache.borrow().get(&t).cloned()) {
+        return Ok(hit);
+    }
+    let mut mask = vec![0.0; t * t];
+    for i in 0..t {
+        for j in i + 1..t {
+            mask[i * t + j] = -1e9;
+        }
+    }
+    let tensor = tensor::constant(vec![t, t], mask)?;
+    MASK_CACHE.with(|cache| cache.borrow_mut().insert(t, Rc::clone(&tensor)));
+    Ok(tensor)
 }
 
 fn map_of(entries: Vec<(&str, Value)>) -> Value {
@@ -690,8 +708,7 @@ pub(crate) fn builtin_sequential(args: &[Value]) -> Result<Value, String> {
 fn apply_linear(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
     let w = tensor_arg("nn.forward", &get_field(layer, "w").ok_or("nn.forward: linear layer has no 'w'")?)?;
     let b = tensor_arg("nn.forward", &get_field(layer, "b").ok_or("nn.forward: linear layer has no 'b'")?)?;
-    let y = tensor::matmul(x, &tensor::transpose(&w)?)?;
-    tensor::add(&y, &b)
+    tensor::linear(x, &w, &b)
 }
 
 fn apply_layer_norm_map(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
@@ -727,7 +744,7 @@ fn apply_attention(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
     let wo = tensor_field("nn.forward", layer, "wo")?;
     let flat = tensor::reshape(x, vec![b * t, d])?;
     let project = |w: &TensorRef| -> Result<TensorRef, String> {
-        let y = tensor::matmul(&flat, &tensor::transpose(w)?)?;
+        let y = tensor::matmul_t(&flat, w)?;
         let split = tensor::reshape(&y, vec![b, t, heads, dh])?;
         tensor::permute(&split, &[0, 2, 1, 3]) // [B, H, T, Dh]
     };
@@ -739,22 +756,13 @@ fn apply_attention(layer: &Value, x: &TensorRef) -> Result<TensorRef, String> {
     let scale = 1.0 / (dh as f64).sqrt();
     let mut scores = tensor::mul(&scores, &tensor::scalar(scale))?;
     if causal {
-        let mut mask = vec![0.0; t * t];
-        for i in 0..t {
-            for j in 0..t {
-                if j > i {
-                    mask[i * t + j] = -1e9;
-                }
-            }
-        }
-        let mask = tensor::constant(vec![t, t], mask)?;
-        scores = tensor::add(&scores, &mask)?;
+        scores = tensor::add(&scores, &causal_mask(t)?)?;
     }
     let weights = tensor::softmax(&scores)?;
     let ctx = tensor::batched_matmul(&weights, &v)?; // [B, H, T, Dh]
     let merged = tensor::permute(&ctx, &[0, 2, 1, 3])?; // [B, T, H, Dh]
     let merged = tensor::reshape(&merged, vec![b * t, d])?;
-    let out = tensor::matmul(&merged, &tensor::transpose(&wo)?)?;
+    let out = tensor::matmul_t(&merged, &wo)?;
     tensor::reshape(&out, vec![b, t, d])
 }
 
@@ -779,9 +787,9 @@ fn apply_transformer_block(layer: &Value, x: &TensorRef) -> Result<TensorRef, St
     let ff1_b = tensor_field("nn.forward", layer, "ff1_b")?;
     let ff2_w = tensor_field("nn.forward", layer, "ff2_w")?;
     let ff2_b = tensor_field("nn.forward", layer, "ff2_b")?;
-    let ff = tensor::add(&tensor::matmul(&flat, &tensor::transpose(&ff1_w)?)?, &ff1_b)?;
+    let ff = tensor::linear(&flat, &ff1_w, &ff1_b)?;
     let ff = tensor::gelu(&ff)?;
-    let out = tensor::add(&tensor::matmul(&ff, &tensor::transpose(&ff2_w)?)?, &ff2_b)?;
+    let out = tensor::linear(&ff, &ff2_w, &ff2_b)?;
     let out = tensor::reshape(&out, vec![b, t, d])?;
     tensor::add(&y, &out)
 }
@@ -960,7 +968,8 @@ pub(crate) fn builtin_generate(args: &[Value]) -> Result<Value, String> {
     for _ in 0..max_new {
         let t = ids.len();
         let input = tensor::constant(vec![1, t], ids.clone())?;
-        let out = forward_tensor(model, &input)?;
+        // Sampling never backpropagates: skip building the gradient graph.
+        let out = tensor::without_grad(|| forward_tensor(model, &input))?;
         let out_shape = out.shape.clone();
         let vocab = match out_shape.as_slice() {
             [rows, v] if *rows == t => *v,

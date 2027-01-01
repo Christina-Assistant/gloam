@@ -55,8 +55,6 @@ gloam check hello.glm      # 只做类型检查
 | `gloam model show <name>` | 查看模型架构、超参、指标、哈希与权重统计（`--json` 输出机器可读格式） |
 | `gloam model params <name>` | 查看权重与偏置（`--layer <i>`、`--limit <n>`、`--json`） |
 | `gloam model export <name> [--out <file>]` | 把存储的模型导出为 safetensors 文件（默认 `.gloam/models/<name>.safetensors`） |
-
-可选的 Cargo features：`cargo build --release --features cuda` 启用 CUDA（需要 CUDA Toolkit 与可用的 NVIDIA 驱动），`--features tls` 启用 HTTPS（`https://` 的 `base_url`，使用系统 TLS 栈，如 Windows SChannel）；默认构建仍为零依赖 CPU 版。
 | `gloam skills list` | 列出 `.gloam/skills/` 里已保存的技能 |
 | `gloam skills show <name>` / `verify <name>` / `verify --all` / `remove <name>` | 查看元数据 / 校验源码哈希 / 全量校验 / 删除技能 |
 | `gloam skills add <name> <file>` | 先 `gloam check` 再保存人工技能（verified） |
@@ -65,6 +63,8 @@ gloam check hello.glm      # 只做类型检查
 | `gloam skills distill <task> --kind classify\|extract` | 从录制的 AI 调用归纳确定性 `learned` 技能 |
 | `gloam skills counterexamples [list\|clear]` | 查看/清空 `ai.judge` 失败反例 |
 | `gloam --version` / `gloam --help` | 版本号 / 用法 |
+
+可选的 Cargo features：`cargo build --release --features cuda` 启用 CUDA（需要 CUDA Toolkit 与可用的 NVIDIA 驱动），`--features tls` 启用 HTTPS（`https://` 的 `base_url`，使用系统 TLS 栈，如 Windows SChannel）；默认构建仍为零依赖 CPU 版。
 
 - `--vm` / `--tree` 用来切换后端，必须写在脚本路径**之前**（默认 `--vm`）。
 - `--offline` 只读 `.gloam/ai-cache/` 回放 AI 响应，不联网；`--sandbox` 禁止写文件、禁止读取工作目录之外的文件。

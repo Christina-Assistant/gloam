@@ -10,10 +10,35 @@
 //! broadcasting, unary negation, 2D `matmul` / `transpose`, `relu`, `tanh`,
 //! `softmax` (last axis) and softmax `cross_entropy`. Everything is CPU `f64`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
+
+thread_local! {
+    /// Set inside [`without_grad`]: ops skip building backward nodes and the data
+    /// copies their backward closures would keep (used by generation/inference).
+    static NO_GRAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether operations currently record a gradient graph.
+pub fn grad_enabled() -> bool {
+    NO_GRAD.with(|flag| !flag.get())
+}
+
+/// Run `f` with gradient recording turned off; results have `requires_grad = false`
+/// and no backward nodes. Nested calls are safe.
+pub fn without_grad<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_GRAD.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = NO_GRAD.with(|flag| flag.replace(true));
+    let _restore = Restore(previous);
+    f()
+}
 
 pub type TensorRef = Rc<Tensor>;
 
@@ -172,7 +197,7 @@ fn make(
     inputs: Vec<TensorRef>,
     backward: Box<dyn Fn(&[f64]) -> Vec<Vec<f64>>>,
 ) -> TensorRef {
-    if inputs.is_empty() {
+    if inputs.is_empty() || !grad_enabled() {
         raw(shape, data, false, None)
     } else {
         let node = Rc::new(Node { inputs, backward });
@@ -245,19 +270,10 @@ fn binary_op(
     df: impl Fn(f64, f64, f64) -> (f64, f64) + 'static,
 ) -> Result<TensorRef, String> {
     let out_shape = broadcast_shape(&a.shape, &b.shape)?;
-    let map_a = broadcast_map(&a.shape, &out_shape);
-    let map_b = broadcast_map(&b.shape, &out_shape);
+    let a_req = a.requires_grad && grad_enabled();
+    let b_req = b.requires_grad && grad_enabled();
     let a_vals = a.values();
     let b_vals = b.values();
-    let n = shape_size(&out_shape);
-    let mut data = Vec::with_capacity(n);
-    for i in 0..n {
-        let av = a_vals[offset_for(&out_shape, &map_a, i)];
-        let bv = b_vals[offset_for(&out_shape, &map_b, i)];
-        data.push(f(av, bv));
-    }
-    let a_req = a.requires_grad;
-    let b_req = b.requires_grad;
     let mut inputs = Vec::new();
     if a_req {
         inputs.push(Rc::clone(a));
@@ -265,18 +281,58 @@ fn binary_op(
     if b_req {
         inputs.push(Rc::clone(b));
     }
+    // Same shapes (the common case): no broadcast map, no per-element index math.
+    if a.shape == b.shape {
+        let data: Vec<f64> = a_vals.iter().zip(&b_vals).map(|(&x, &y)| f(x, y)).collect();
+        let backward = move |g: &[f64]| {
+            let mut out = Vec::new();
+            if a_req {
+                out.push(
+                    g.iter()
+                        .zip(&a_vals)
+                        .zip(&b_vals)
+                        .map(|((&gi, &x), &y)| df(gi, x, y).0)
+                        .collect::<Vec<f64>>(),
+                );
+            }
+            if b_req {
+                out.push(
+                    g.iter()
+                        .zip(&a_vals)
+                        .zip(&b_vals)
+                        .map(|((&gi, &x), &y)| df(gi, x, y).1)
+                        .collect::<Vec<f64>>(),
+                );
+            }
+            out
+        };
+        return Ok(make(out_shape, data, inputs, Box::new(backward)));
+    }
+    let map_a = broadcast_map(&a.shape, &out_shape);
+    let map_b = broadcast_map(&b.shape, &out_shape);
+    let n = shape_size(&out_shape);
+    let mut data = Vec::with_capacity(n);
+    for i in 0..n {
+        let av = a_vals[offset_for(&out_shape, &map_a, i)];
+        let bv = b_vals[offset_for(&out_shape, &map_b, i)];
+        data.push(f(av, bv));
+    }
     let a_numel = a.numel();
     let b_numel = b.numel();
     let shape_for_backward = out_shape.clone();
     let backward = move |g: &[f64]| {
-        let mut ga = vec![0.0; a_numel];
-        let mut gb = vec![0.0; b_numel];
+        let mut ga = if a_req { vec![0.0; a_numel] } else { Vec::new() };
+        let mut gb = if b_req { vec![0.0; b_numel] } else { Vec::new() };
         for i in 0..n {
             let ia = offset_for(&shape_for_backward, &map_a, i);
             let ib = offset_for(&shape_for_backward, &map_b, i);
             let (da, db) = df(g[i], a_vals[ia], b_vals[ib]);
-            ga[ia] += da;
-            gb[ib] += db;
+            if a_req {
+                ga[ia] += da;
+            }
+            if b_req {
+                gb[ib] += db;
+            }
         }
         let mut out = Vec::new();
         if a_req {
@@ -343,18 +399,9 @@ pub fn matmul(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String> {
     let av = a.values();
     let bv = b.values();
     let mut data = vec![0.0; m * n];
-    for i in 0..m {
-        for p in 0..k {
-            let aip = av[i * k + p];
-            if aip != 0.0 {
-                for j in 0..n {
-                    data[i * n + j] += aip * bv[p * n + j];
-                }
-            }
-        }
-    }
-    let a_req = a.requires_grad;
-    let b_req = b.requires_grad;
+    crate::gemm::matmul(&av, m, k, &bv, n, &mut data);
+    let a_req = a.requires_grad && grad_enabled();
+    let b_req = b.requires_grad && grad_enabled();
     let mut inputs = Vec::new();
     if a_req {
         inputs.push(Rc::clone(a));
@@ -362,36 +409,162 @@ pub fn matmul(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String> {
     if b_req {
         inputs.push(Rc::clone(b));
     }
-    let av_for_b = av.clone();
-    let bv_for_a = bv.clone();
+    let av_for_b = if b_req { av } else { Vec::new() };
+    let bv_for_a = if a_req { bv } else { Vec::new() };
     let backward = move |g: &[f64]| {
         let mut out = Vec::new();
         if a_req {
-            // dA[i,p] = sum_j G[i,j] * B[p,j]
+            // dA = G @ Bᵀ  (m x k)
+            let mut bt = vec![0.0; n * k];
+            crate::gemm::transpose_into(&bv_for_a, k, n, &mut bt);
             let mut ga = vec![0.0; m * k];
-            for i in 0..m {
-                for j in 0..n {
-                    let gij = g[i * n + j];
-                    if gij != 0.0 {
-                        for p in 0..k {
-                            ga[i * k + p] += gij * bv_for_a[p * n + j];
-                        }
-                    }
-                }
-            }
+            crate::gemm::matmul(g, m, n, &bt, k, &mut ga);
             out.push(ga);
         }
         if b_req {
-            // dB[p,j] = sum_i A[i,p] * G[i,j]
+            // dB = Aᵀ @ G  (k x n)
+            let mut at = vec![0.0; k * m];
+            crate::gemm::transpose_into(&av_for_b, m, k, &mut at);
             let mut gb = vec![0.0; k * n];
-            for i in 0..m {
-                for p in 0..k {
-                    let aip = av_for_b[i * k + p];
-                    if aip != 0.0 {
-                        for j in 0..n {
-                            gb[p * n + j] += aip * g[i * n + j];
-                        }
-                    }
+            crate::gemm::matmul(&at, k, m, g, n, &mut gb);
+            out.push(gb);
+        }
+        out
+    };
+    Ok(make(vec![m, n], data, inputs, Box::new(backward)))
+}
+
+/// `a @ bᵀ` for 2D tensors: `a [m, k]` and `b [n, k]` give `[m, n]`. Avoids
+/// materializing the transpose (and its backward node) in linear layers.
+pub fn matmul_t(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String> {
+    if a.rank() != 2 || b.rank() != 2 {
+        return Err(format!(
+            "matmul expects 2D tensors, got {} and {}",
+            fmt_shape(&a.shape),
+            fmt_shape(&b.shape)
+        ));
+    }
+    let (m, k) = (a.shape[0], a.shape[1]);
+    let (n, k2) = (b.shape[0], b.shape[1]);
+    if k != k2 {
+        return Err(format!(
+            "matmul shape mismatch: {} and {} transposed",
+            fmt_shape(&a.shape),
+            fmt_shape(&b.shape)
+        ));
+    }
+    let av = a.values();
+    let bv = b.values();
+    let mut bt = vec![0.0; k * n];
+    crate::gemm::transpose_into(&bv, n, k, &mut bt);
+    let mut data = vec![0.0; m * n];
+    crate::gemm::matmul(&av, m, k, &bt, n, &mut data);
+    let a_req = a.requires_grad && grad_enabled();
+    let b_req = b.requires_grad && grad_enabled();
+    let mut inputs = Vec::new();
+    if a_req {
+        inputs.push(Rc::clone(a));
+    }
+    if b_req {
+        inputs.push(Rc::clone(b));
+    }
+    let av_for_b = if b_req { av } else { Vec::new() };
+    let bv_for_a = if a_req { bv } else { Vec::new() };
+    let backward = move |g: &[f64]| {
+        let mut out = Vec::new();
+        if a_req {
+            // dA = G @ B  (m x k)
+            let mut ga = vec![0.0; m * k];
+            crate::gemm::matmul(g, m, n, &bv_for_a, k, &mut ga);
+            out.push(ga);
+        }
+        if b_req {
+            // dB = Gᵀ @ A  (n x k)
+            let mut gt = vec![0.0; n * m];
+            crate::gemm::transpose_into(g, m, n, &mut gt);
+            let mut gb = vec![0.0; n * k];
+            crate::gemm::matmul(&gt, n, m, &av_for_b, k, &mut gb);
+            out.push(gb);
+        }
+        out
+    };
+    Ok(make(vec![m, n], data, inputs, Box::new(backward)))
+}
+
+/// Fused linear layer: `x @ wᵀ + b` for `x [m, k]`, `w [n, k]`, `b [n]`.
+/// One graph node instead of matmul + broadcast-add, and one pass for the bias.
+pub fn linear(x: &TensorRef, w: &TensorRef, b: &TensorRef) -> Result<TensorRef, String> {
+    if x.rank() != 2 || w.rank() != 2 || b.rank() != 1 {
+        return Err(format!(
+            "linear expects x [batch, in], w [out, in] and b [out], got {}, {} and {}",
+            fmt_shape(&x.shape),
+            fmt_shape(&w.shape),
+            fmt_shape(&b.shape)
+        ));
+    }
+    let (m, k) = (x.shape[0], x.shape[1]);
+    let (n, k2) = (w.shape[0], w.shape[1]);
+    if k != k2 {
+        return Err(format!(
+            "linear shape mismatch: x {} and w {}",
+            fmt_shape(&x.shape),
+            fmt_shape(&w.shape)
+        ));
+    }
+    if b.shape[0] != n {
+        return Err(format!(
+            "linear: bias {} does not match output width {n}",
+            fmt_shape(&b.shape)
+        ));
+    }
+    let xv = x.values();
+    let wv = w.values();
+    let bv = b.values();
+    let mut wt = vec![0.0; k * n];
+    crate::gemm::transpose_into(&wv, n, k, &mut wt);
+    let mut data = vec![0.0; m * n];
+    crate::gemm::matmul(&xv, m, k, &wt, n, &mut data);
+    for row in data.chunks_mut(n) {
+        for (d, &bias) in row.iter_mut().zip(&bv) {
+            *d += bias;
+        }
+    }
+    let x_req = x.requires_grad && grad_enabled();
+    let w_req = w.requires_grad && grad_enabled();
+    let b_req = b.requires_grad && grad_enabled();
+    let mut inputs = Vec::new();
+    if x_req {
+        inputs.push(Rc::clone(x));
+    }
+    if w_req {
+        inputs.push(Rc::clone(w));
+    }
+    if b_req {
+        inputs.push(Rc::clone(b));
+    }
+    let xv_for_w = if w_req { xv } else { Vec::new() };
+    let wv_for_x = if x_req { wv } else { Vec::new() };
+    let backward = move |g: &[f64]| {
+        let mut out = Vec::new();
+        if x_req {
+            // dX = G @ W  (m x k)
+            let mut gx = vec![0.0; m * k];
+            crate::gemm::matmul(g, m, n, &wv_for_x, k, &mut gx);
+            out.push(gx);
+        }
+        if w_req {
+            // dW = Gᵀ @ X  (n x k)
+            let mut gt = vec![0.0; n * m];
+            crate::gemm::transpose_into(g, m, n, &mut gt);
+            let mut gw = vec![0.0; n * k];
+            crate::gemm::matmul(&gt, n, m, &xv_for_w, k, &mut gw);
+            out.push(gw);
+        }
+        if b_req {
+            let mut gb = vec![0.0; n];
+            for row in g.chunks(n) {
+                for (acc, &v) in gb.iter_mut().zip(row) {
+                    *acc += v;
                 }
             }
             out.push(gb);
@@ -446,7 +619,7 @@ pub fn relu(a: &TensorRef) -> Result<TensorRef, String> {
 pub fn tanh(a: &TensorRef) -> Result<TensorRef, String> {
     let av = a.values();
     let data: Vec<f64> = av.iter().map(|v| v.tanh()).collect();
-    let y = data.clone();
+    let y = if grad_enabled() { data.clone() } else { Vec::new() };
     let inputs = if a.requires_grad { vec![Rc::clone(a)] } else { Vec::new() };
     let backward = move |g: &[f64]| {
         let ga: Vec<f64> = g
@@ -503,11 +676,8 @@ pub fn cross_entropy(logits: &TensorRef, targets: &TensorRef) -> Result<TensorRe
     if n == 0 || c == 0 {
         return Err("cross_entropy: logits must not be empty".to_owned());
     }
-    let probs = softmax(logits)?.values();
-    let lv = logits.values();
-    // Recompute with the same stable formula is unnecessary; softmax() already
-    // produced the probabilities the loss needs.
-    let _ = lv;
+    // Same values as `softmax(logits)`, without building a throwaway graph node.
+    let probs = softmax_values(&logits.values(), c, n);
     let tv = targets.values();
     let index_targets: Option<Vec<usize>> = if targets.shape == vec![n] {
         let mut idx = Vec::with_capacity(n);
@@ -559,7 +729,7 @@ pub fn cross_entropy(logits: &TensorRef, targets: &TensorRef) -> Result<TensorRe
     for value in &mut grad_logits {
         *value /= batch;
     }
-    let inputs = if logits.requires_grad { vec![Rc::clone(logits)] } else { Vec::new() };
+    let inputs = if logits.requires_grad && grad_enabled() { vec![Rc::clone(logits)] } else { Vec::new() };
     let backward = move |g: &[f64]| {
         let scale = g[0];
         vec![grad_logits.iter().map(|v| v * scale).collect()]
@@ -590,7 +760,9 @@ pub fn grad(loss: &TensorRef, params: &[TensorRef]) -> Result<Vec<TensorRef>, St
     grads.insert(Rc::as_ptr(loss) as usize, vec![1.0; loss.numel()]);
     for t in order.iter().rev() {
         let key = Rc::as_ptr(t) as usize;
-        let Some(g) = grads.get(&key).cloned() else { continue };
+        // Reverse topological order: every consumer of this tensor has already run,
+        // so its gradient is final and can be moved out.
+        let Some(g) = grads.remove(&key) else { continue };
         let node = t.node.as_ref().expect("visited tensors carry a node");
         let input_grads = (node.backward)(&g);
         for (input, ig) in node.inputs.iter().zip(input_grads) {
@@ -745,19 +917,17 @@ pub fn batched_matmul(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String>
     let mut data = vec![0.0; batch * m * n];
     for bi in 0..batch {
         let (ab, bb, cb) = (bi * m * k, bi * k * n, bi * m * n);
-        for i in 0..m {
-            for p in 0..k {
-                let aip = av[ab + i * k + p];
-                if aip != 0.0 {
-                    for j in 0..n {
-                        data[cb + i * n + j] += aip * bv[bb + p * n + j];
-                    }
-                }
-            }
-        }
+        crate::gemm::matmul_serial(
+            &av[ab..ab + m * k],
+            m,
+            k,
+            &bv[bb..bb + k * n],
+            n,
+            &mut data[cb..cb + m * n],
+        );
     }
-    let a_req = a.requires_grad;
-    let b_req = b.requires_grad;
+    let a_req = a.requires_grad && grad_enabled();
+    let b_req = b.requires_grad && grad_enabled();
     let mut inputs = Vec::new();
     if a_req {
         inputs.push(Rc::clone(a));
@@ -765,41 +935,43 @@ pub fn batched_matmul(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String>
     if b_req {
         inputs.push(Rc::clone(b));
     }
-    let av_b = av.clone();
-    let bv_b = bv.clone();
+    let av_b = if b_req { av } else { Vec::new() };
+    let bv_b = if a_req { bv } else { Vec::new() };
     let backward = move |g: &[f64]| {
         let mut out = Vec::new();
         if a_req {
+            // dA = G @ Bᵀ per batch element.
+            let mut bt = vec![0.0; n * k];
             let mut ga = vec![0.0; batch * m * k];
             for bi in 0..batch {
                 let (gb, bb, ab) = (bi * m * n, bi * k * n, bi * m * k);
-                for i in 0..m {
-                    for j in 0..n {
-                        let gij = g[gb + i * n + j];
-                        if gij != 0.0 {
-                            for p in 0..k {
-                                ga[ab + i * k + p] += gij * bv_b[bb + p * n + j];
-                            }
-                        }
-                    }
-                }
+                crate::gemm::transpose_into(&bv_b[bb..bb + k * n], k, n, &mut bt);
+                crate::gemm::matmul_serial(
+                    &g[gb..gb + m * n],
+                    m,
+                    n,
+                    &bt,
+                    k,
+                    &mut ga[ab..ab + m * k],
+                );
             }
             out.push(ga);
         }
         if b_req {
+            // dB = Aᵀ @ G per batch element.
+            let mut at = vec![0.0; k * m];
             let mut gb = vec![0.0; batch * k * n];
             for bi in 0..batch {
                 let (cg, ab, bb) = (bi * m * n, bi * m * k, bi * k * n);
-                for i in 0..m {
-                    for p in 0..k {
-                        let aip = av_b[ab + i * k + p];
-                        if aip != 0.0 {
-                            for j in 0..n {
-                                gb[bb + p * n + j] += aip * g[cg + i * n + j];
-                            }
-                        }
-                    }
-                }
+                crate::gemm::transpose_into(&av_b[ab..ab + m * k], m, k, &mut at);
+                crate::gemm::matmul_serial(
+                    &at,
+                    k,
+                    m,
+                    &g[cg..cg + m * n],
+                    n,
+                    &mut gb[bb..bb + k * n],
+                );
             }
             out.push(gb);
         }
@@ -857,8 +1029,8 @@ pub fn gelu(a: &TensorRef) -> Result<TensorRef, String> {
         .iter()
         .map(|&x| 0.5 * x * (1.0 + (C * (x + 0.044_715 * x * x * x)).tanh()))
         .collect();
-    let xv = av.clone();
-    let inputs = if a.requires_grad { vec![Rc::clone(a)] } else { Vec::new() };
+    let xv = if grad_enabled() { av } else { Vec::new() };
+    let inputs = if a.requires_grad && grad_enabled() { vec![Rc::clone(a)] } else { Vec::new() };
     let backward = move |g: &[f64]| {
         let ga: Vec<f64> = g
             .iter()
@@ -914,9 +1086,9 @@ pub fn layer_norm(
             data[r * cols + j] = gv[j] * h + bv[j];
         }
     }
-    let a_req = a.requires_grad;
-    let g_req = gamma.requires_grad;
-    let b_req = beta.requires_grad;
+    let a_req = a.requires_grad && grad_enabled();
+    let g_req = gamma.requires_grad && grad_enabled();
+    let b_req = beta.requires_grad && grad_enabled();
     let mut inputs = Vec::new();
     if a_req {
         inputs.push(Rc::clone(a));
@@ -927,8 +1099,8 @@ pub fn layer_norm(
     if b_req {
         inputs.push(Rc::clone(beta));
     }
-    let xhat_b = xhat.clone();
-    let gv_b = gv.clone();
+    let xhat_b = if a_req || g_req { xhat } else { Vec::new() };
+    let gv_b = if a_req { gv } else { Vec::new() };
     let backward = move |g: &[f64]| {
         let mut out = Vec::new();
         if a_req {
@@ -1421,6 +1593,112 @@ mod tests {
         assert_eq!(randperm(5, 1).len(), 5);
         assert_eq!(randperm(5, 1), randperm(5, 1));
         assert_ne!(randperm(5, 1), randperm(5, 2));
+    }
+
+    #[test]
+    fn matmul_transposed_matches_matmul_and_passes_gradcheck() {
+        let av = vec![0.5, -1.0, 0.25, 0.75, 0.1, -0.3];
+        let bv = vec![0.2, 0.4, -0.6, 0.8, -0.1, 0.3, 0.5, -0.2, 0.1, 0.7, -0.4, 0.9];
+        let a = param(vec![2, 3], av.clone()).unwrap();
+        let b = param(vec![4, 3], bv.clone()).unwrap();
+        let y = matmul_t(&a, &b).unwrap();
+        assert_eq!(y.shape, vec![2, 4]);
+        let direct = matmul(&a, &transpose(&b).unwrap()).unwrap();
+        for (x, d) in y.values().iter().zip(direct.values()) {
+            assert!((x - d).abs() < 1e-12);
+        }
+        assert!(matmul_t(&a, &constant(vec![5, 2], vec![0.0; 10]).unwrap()).is_err());
+        let eps = 1e-6;
+        let w = constant(vec![2, 4], vec![0.3, -0.2, 0.7, 0.1, 0.9, 0.4, -0.5, 0.6]).unwrap();
+        let loss = mul(&y, &w).unwrap();
+        let g = grad(&loss, &[a.clone(), b.clone()]).unwrap();
+        let eval = |av2: &[f64], bv2: &[f64]| -> f64 {
+            let a2 = constant(vec![2, 3], av2.to_vec()).unwrap();
+            let b2 = constant(vec![4, 3], bv2.to_vec()).unwrap();
+            let y2 = matmul_t(&a2, &b2).unwrap();
+            mul(&y2, &w).unwrap().values().iter().sum()
+        };
+        for i in 0..av.len() {
+            let mut plus = av.clone();
+            plus[i] += eps;
+            let mut minus = av.clone();
+            minus[i] -= eps;
+            let numeric = (eval(&plus, &bv) - eval(&minus, &bv)) / (2.0 * eps);
+            assert!((numeric - g[0].values()[i]).abs() < 1e-5, "da[{i}]");
+        }
+        for i in 0..bv.len() {
+            let mut plus = bv.clone();
+            plus[i] += eps;
+            let mut minus = bv.clone();
+            minus[i] -= eps;
+            let numeric = (eval(&av, &plus) - eval(&av, &minus)) / (2.0 * eps);
+            assert!((numeric - g[1].values()[i]).abs() < 1e-5, "db[{i}]");
+        }
+    }
+
+    #[test]
+    fn fused_linear_matches_matmul_plus_bias_and_passes_gradcheck() {
+        let xv = vec![0.5, -1.0, 0.25, 0.75];
+        let wv = vec![0.2, 0.4, -0.6, 0.8, 0.1, -0.3];
+        let bv = vec![0.05, -0.1, 0.2];
+        let x = param(vec![2, 2], xv.clone()).unwrap();
+        let w = param(vec![3, 2], wv.clone()).unwrap();
+        let b = param(vec![3], bv.clone()).unwrap();
+        let y = linear(&x, &w, &b).unwrap();
+        assert_eq!(y.shape, vec![2, 3]);
+        let reference = add(&matmul_t(&x, &w).unwrap(), &b).unwrap();
+        for (a, r) in y.values().iter().zip(reference.values()) {
+            assert!((a - r).abs() < 1e-12);
+        }
+        assert!(linear(&x, &constant(vec![3, 5], vec![0.0; 15]).unwrap(), &b).is_err());
+        assert!(linear(&x, &w, &constant(vec![2], vec![0.0; 2]).unwrap()).is_err());
+        assert!(linear(&x, &b, &b).is_err());
+
+        let out_w = constant(vec![2, 3], vec![0.3, -0.2, 0.7, 0.1, 0.9, 0.4]).unwrap();
+        let loss = mul(&y, &out_w).unwrap();
+        let g = grad(&loss, &[x.clone(), w.clone(), b.clone()]).unwrap();
+        let eval = |xv2: &[f64], wv2: &[f64], bv2: &[f64]| -> f64 {
+            let x2 = constant(vec![2, 2], xv2.to_vec()).unwrap();
+            let w2 = constant(vec![3, 2], wv2.to_vec()).unwrap();
+            let b2 = constant(vec![3], bv2.to_vec()).unwrap();
+            mul(&linear(&x2, &w2, &b2).unwrap(), &out_w).unwrap().values().iter().sum()
+        };
+        let eps = 1e-6;
+        let check = |base: &[f64], actual: &[f64], what: &str, f: &dyn Fn(&[f64]) -> f64| {
+            for i in 0..base.len() {
+                let mut plus = base.to_vec();
+                plus[i] += eps;
+                let mut minus = base.to_vec();
+                minus[i] -= eps;
+                let numeric = (f(&plus) - f(&minus)) / (2.0 * eps);
+                assert!((numeric - actual[i]).abs() < 1e-5, "{what}[{i}]: analytic {} vs numeric {numeric}", actual[i]);
+            }
+        };
+        check(&xv, &g[0].values(), "dx", &|v| eval(v, &wv, &bv));
+        check(&wv, &g[1].values(), "dw", &|v| eval(&xv, v, &bv));
+        check(&bv, &g[2].values(), "db", &|v| eval(&xv, &wv, v));
+    }
+
+    #[test]
+    fn without_grad_skips_the_graph_but_keeps_values() {
+        let x = param(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        let w = param(vec![2, 2], vec![0.5, -0.5, 0.25, 0.75]).unwrap();
+        let y = without_grad(|| matmul_t(&x, &w).unwrap());
+        assert!(!y.requires_grad);
+        assert!(y.node.is_none());
+        let normal = matmul(&x, &transpose(&w).unwrap()).unwrap();
+        assert!(normal.requires_grad);
+        for (a, b) in y.values().iter().zip(normal.values()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        assert!(grad_enabled());
+        let inner = without_grad(|| {
+            assert!(!grad_enabled());
+            relu(&x).unwrap()
+        });
+        assert!(!inner.requires_grad);
+        assert!(grad_enabled());
+        assert!(relu(&x).unwrap().requires_grad);
     }
 }
 

@@ -38,6 +38,7 @@ use crate::timeline;
 use crate::value::{Key, Native, Value};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -650,7 +651,7 @@ fn match_line(args: &[Value]) -> Result<Value, String> {
     arity("match", args, 2)?;
     match (&args[0], &args[1]) {
         (Value::Str(line), Value::Str(text)) => {
-            let pieces = pattern::parse(text)?;
+            let pieces = pattern::parse_cached(text)?;
             Ok(match pattern::matches(&pieces, line) {
                 Some(found) => Value::new_map(
                     found
@@ -851,14 +852,18 @@ fn join(args: &[Value]) -> Result<Value, String> {
     let Value::List(items) = &args[0] else {
         return Err(wrong("join", "a list of str", &args[0]));
     };
-    let mut parts = Vec::new();
-    for item in items.borrow().iter() {
-        match item {
-            Value::Str(s) => parts.push(s.to_string()),
-            other => return Err(wrong("join", "a list of str", other)),
+    let items = items.borrow();
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let Value::Str(s) = item else {
+            return Err(wrong("join", "a list of str", item));
+        };
+        if i > 0 {
+            out.push_str(sep);
         }
+        out.push_str(s);
     }
-    Ok(Value::str(&parts.join(sep)))
+    Ok(Value::str(&out))
 }
 
 fn chars(args: &[Value]) -> Result<Value, String> {
@@ -992,10 +997,24 @@ fn concat(args: &[Value]) -> Result<Value, String> {
 
 fn unique(args: &[Value]) -> Result<Value, String> {
     let items = list_arg("unique", args)?;
-    let mut out: Vec<Value> = Vec::new();
+    // Scalar values (the common case) dedupe through a hash set; only composite
+    // values fall back to equality comparison against earlier composites.
+    let mut seen: HashSet<Key> = HashSet::new();
+    let mut others: Vec<Value> = Vec::new();
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
     for item in items {
-        if !out.contains(&item) {
-            out.push(item);
+        match Key::from_value(&item) {
+            Ok(key) => {
+                if seen.insert(key) {
+                    out.push(item);
+                }
+            }
+            Err(_) => {
+                if !others.contains(&item) {
+                    others.push(item.clone());
+                    out.push(item);
+                }
+            }
         }
     }
     Ok(Value::new_list(out))

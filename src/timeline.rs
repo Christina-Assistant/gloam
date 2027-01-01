@@ -2,6 +2,7 @@
 //! one before.
 
 use crate::pattern;
+use std::rc::Rc;
 
 /// A step's text (a `match` pattern that may sit anywhere in a line) and its limit.
 pub struct Step {
@@ -20,6 +21,17 @@ enum Clock {
 }
 
 pub fn check(lines: &[String], steps: &[Step]) -> Result<(), String> {
+    // Compile the brace patterns once; plain text needs no matcher.
+    let matchers: Vec<Option<Rc<Vec<pattern::Piece>>>> = steps
+        .iter()
+        .map(|step| {
+            if step.text.contains(['{', '}']) {
+                pattern::parse_cached(&format!("{{_}}{}{{_}}", step.text)).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<_, _>>()?;
     let mut next = 0;
     let mut clock = None;
     let mut now = None;
@@ -37,7 +49,7 @@ pub fn check(lines: &[String], steps: &[Step]) -> Result<(), String> {
             }
         }
         let Some(step) = steps.get(next) else { break };
-        if !contains(line, &step.text)? {
+        if !contains(line, &step.text, &matchers[next]) {
             continue;
         }
         if let Some(limit) = step.within_ms {
@@ -83,13 +95,12 @@ pub fn check(lines: &[String], steps: &[Step]) -> Result<(), String> {
     ))
 }
 
-fn contains(line: &str, text: &str) -> Result<bool, String> {
+fn contains(line: &str, text: &str, compiled: &Option<Rc<Vec<pattern::Piece>>>) -> bool {
     // Plain text is by far the common case and needs no backtracking.
-    if !text.contains(['{', '}']) {
-        return Ok(line.contains(text));
+    match compiled {
+        Some(pieces) => pattern::matches(pieces, line).is_some(),
+        None => line.contains(text),
     }
-    let pieces = pattern::parse(&format!("{{_}}{text}{{_}}"))?;
-    Ok(pattern::matches(&pieces, line).is_some())
 }
 
 fn elapsed(from: i64, to: i64, clock: Option<Clock>) -> Option<i64> {

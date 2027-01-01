@@ -44,7 +44,7 @@ pub enum Value {
 }
 
 /// Map key. `BTreeMap` keeps iteration and printing order deterministic.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Key {
     Bool(bool),
     Int(i64),
