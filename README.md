@@ -483,7 +483,7 @@ print(nn.tolist(probs));
 # 1) 架构自检（copy 任务，0.2 秒）：loss 2.78 -> ~0.01
 gloam examples\vesper_gpt.glm
 
-# 2) 用 22 条内置问答语料训练小模型（100 epoch，约 9–10 秒），保存到 .gloam/models/vesper_gpt_qa.json
+# 2) 用 22 条内置问答语料训练小模型（100 epoch，约 9–10 秒），保存到 .gloam/vesper/vesper_gpt_qa.json
 gloam examples\vesper_gpt.glm train
 
 # 3) 加载已保存模型逐题问答
@@ -494,7 +494,7 @@ gloam examples\vesper_gpt.glm ask "what is gloam?" "which layers does vesper gpt
 
 ```glm
 import "vesper_gpt_lib.glm";
-let bundle = vg_load_bundle(".gloam/models/vesper_gpt_qa.json");
+let bundle = vg_load_bundle(".gloam/vesper/vesper_gpt_qa.json");
 print(vg_answer(bundle, "what is gloam?", 64));      // gloam is a small scripting language.
 let out = vg_generate(bundle["model"], bundle["cfg"], bundle["tok"], "q: what is gqa?\na: ", 64);
 ```

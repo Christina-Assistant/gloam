@@ -4,12 +4,14 @@
 //
 // 用法：
 //   gloam examples/vesper_gpt.glm                 # 快速 copy 任务自检（架构前向/反向）
-//   gloam examples/vesper_gpt.glm train           # 训练小型问答模型并保存到 .gloam/models/vesper_gpt_qa.json
+//   gloam examples/vesper_gpt.glm train           # 训练小型问答模型并保存到 .gloam/vesper/vesper_gpt_qa.json
 //   gloam examples/vesper_gpt.glm ask "what is vesper?" "what is gloam?"
 //                                                 # 加载已保存模型，逐题贪心生成答案
 import "vesper_gpt_lib.glm";
 
-let MODEL_PATH = ".gloam/models/vesper_gpt_qa.json";
+let MODEL_PATH = ".gloam/vesper/vesper_gpt_qa.json";
+// 兼容旧路径（早期版本把自定义 GPT 权重写在 .gloam/models/ 下）
+let LEGACY_MODEL_PATH = ".gloam/models/vesper_gpt_qa.json";
 
 // ---------------- copy 任务自检数据（同 micro_forge.make_copy_identity_dataset） ----------------
 let demo_rng = 2463534242;
@@ -73,7 +75,7 @@ fn train_qa() {
     let cfg = vg_cfg(vocab, 48, 2, 4, 2, 96, 80);
     print(f"vocab {vocab}, pairs {len(pairs)}");
     let model = vg_train_lm(cfg, tok, texts, 100, 0.02);
-    mkdir(".gloam/models");
+    mkdir(".gloam/vesper");
     vg_save_bundle(MODEL_PATH, model, cfg, tok);
     print("saved model:", MODEL_PATH);
     let bundle = {"model": model, "cfg": cfg, "tok": tok};
@@ -83,7 +85,11 @@ fn train_qa() {
 
 // ---------------- 加载模型并回答问题 ----------------
 fn ask_questions(questions: [str]) {
-    let bundle = vg_load_bundle(MODEL_PATH);
+    let path = MODEL_PATH;
+    if !exists(path) && exists(LEGACY_MODEL_PATH) {
+        path = LEGACY_MODEL_PATH;
+    }
+    let bundle = vg_load_bundle(path);
     for q in questions {
         print("Q:", q);
         print("A:", vg_answer(bundle, q, 64));
@@ -98,7 +104,7 @@ if len(argv) > 0 {
 if mode == "train" {
     train_qa();
 } else if mode == "ask" {
-    if exists(MODEL_PATH) {
+    if exists(MODEL_PATH) || exists(LEGACY_MODEL_PATH) {
         ask_questions(slice(argv, 1, len(argv)));
     } else {
         print("model not found:", MODEL_PATH);

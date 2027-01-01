@@ -1571,6 +1571,11 @@ impl ModelStore {
             }
             let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             let value = Json::parse(&text).map_err(|e| format!("invalid model file {}: {e}", path.display()))?;
+            // `.gloam/models/` can also hold checkpoints written by other tools
+            // (e.g. a custom Gloam architecture); only list `gloam-model/1` files.
+            if value.get("format").and_then(Json::as_str) != Some(FORMAT) {
+                continue;
+            }
             models.push(Model::from_json(&value).map_err(|e| format!("invalid model file {}: {e}", path.display()))?);
         }
         models.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1785,6 +1790,26 @@ mod tests {
         assert!(full.contains("layer 0: 2 -> 8"), "{full}");
         assert!(!full.contains("more weights hidden"), "{full}");
         assert!(loaded.params_text(Some(9), None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_skips_json_files_of_other_formats() {
+        let dir = std::env::temp_dir().join(format!("gloam-model-list-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ModelStore::in_project(&dir);
+        let model = Model::new("mlp", 2, 3, vec![8], Activation::Relu, 42);
+        store.save(&model).unwrap();
+        fs::write(
+            store.root().join("custom_arch.json"),
+            r#"{"format":"vesper-gpt-glm/1","cfg":{"dim":48}}"#,
+        )
+        .unwrap();
+        let names: Vec<String> = store.list().unwrap().into_iter().map(|m| m.name).collect();
+        assert_eq!(names, vec!["mlp".to_string()]);
+        // 显式按名字加载仍然成功，不存在的模型正常报错
+        assert!(store.load("mlp").is_ok());
+        assert!(store.load("custom_arch").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
