@@ -690,14 +690,14 @@ dependencies = [
 
 [[package]]
 name = "gloam-ai"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "native-tls",
 ]
 
 [[package]]
 name = "gloam-lang"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "candle-core",
  "gloam-ai",
