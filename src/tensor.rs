@@ -89,7 +89,7 @@ pub fn f32_mode() -> bool {
 
 pub struct Tensor {
     pub shape: Vec<usize>,
-    data: RefCell<Storage>,
+    data: Rc<RefCell<Storage>>,
     pub requires_grad: bool,
     node: Option<Rc<Node>>,
 }
@@ -199,7 +199,7 @@ fn raw(shape: Vec<usize>, data: Vec<f64>, requires_grad: bool, node: Option<Rc<N
     };
     Rc::new(Tensor {
         shape,
-        data: RefCell::new(storage),
+        data: Rc::new(RefCell::new(storage)),
         requires_grad,
         node,
     })
@@ -214,7 +214,7 @@ fn raw_f32(shape: Vec<usize>, data: Vec<f32>, requires_grad: bool, node: Option<
     };
     Rc::new(Tensor {
         shape,
-        data: RefCell::new(storage),
+        data: Rc::new(RefCell::new(storage)),
         requires_grad,
         node,
     })
@@ -1048,18 +1048,32 @@ pub fn grad(loss: &TensorRef, params: &[TensorRef]) -> Result<Vec<TensorRef>, St
 
 /// Memory layout is unchanged; only the shape changes.
 pub fn reshape(a: &TensorRef, shape: Vec<usize>) -> Result<TensorRef, String> {
-    let data = a.values();
-    if shape_size(&shape) != data.len() {
+    let numel = a.numel();
+    if shape_size(&shape) != numel {
         return Err(format!(
             "reshape: cannot reshape {} ({} values) into {}",
             fmt_shape(&a.shape),
-            data.len(),
+            numel,
             fmt_shape(&shape)
         ));
     }
-    let inputs = if a.requires_grad { vec![Rc::clone(a)] } else { Vec::new() };
-    // Flat order is identical, so the gradient of an input element is its own gradient.
-    Ok(make(shape, data, inputs, Box::new(move |g: &[f64]| vec![g.to_vec()])))
+    // Flat order is unchanged, so the shape alone defines the view: share the buffer
+    // (no copy) and keep a gradient node that passes the flat gradient through.
+    let grad_on = a.requires_grad && grad_enabled();
+    let node = if grad_on {
+        Some(Rc::new(Node {
+            inputs: vec![Rc::clone(a)],
+            backward: Box::new(move |g: &[f64]| vec![g.to_vec()]),
+        }))
+    } else {
+        None
+    };
+    Ok(Rc::new(Tensor {
+        shape,
+        data: Rc::clone(&a.data),
+        requires_grad: grad_on,
+        node,
+    }))
 }
 
 /// Reorder the axes: `out.shape[i] == a.shape[order[i]]`.
@@ -1743,6 +1757,645 @@ pub fn add_position(x: &TensorRef, weight: &TensorRef) -> Result<TensorRef, Stri
     Ok(make(x.shape.clone(), data, inputs, Box::new(backward)))
 }
 
+// ---------------------------------------------------------------- ops for custom architectures
+
+fn norm_axis(axis: i64, rank: usize, what: &str) -> Result<usize, String> {
+    let a = if axis < 0 { axis + rank as i64 } else { axis };
+    if a < 0 || a >= rank as i64 {
+        return Err(format!("{what}: axis {axis} is out of range for a rank-{rank} tensor"));
+    }
+    Ok(a as usize)
+}
+
+/// Slice `a` along `axis` between character-style indices `start..end`
+/// (negative indices count from the end; out-of-range bounds are clamped).
+pub fn slice_axis(a: &TensorRef, axis: i64, start: i64, end: i64) -> Result<TensorRef, String> {
+    let rank = a.rank();
+    if rank == 0 {
+        return Err("slice: cannot slice a scalar tensor".to_string());
+    }
+    let ax = norm_axis(axis, rank, "slice")?;
+    let dim = a.shape[ax] as i64;
+    let clamp = |v: i64| {
+        let v = if v < 0 { v + dim } else { v };
+        v.clamp(0, dim)
+    };
+    let s = clamp(start);
+    let e = clamp(end).max(s);
+    let (s, e) = (s as usize, e as usize);
+    let len = e - s;
+    let outer: usize = a.shape[..ax].iter().product();
+    let inner: usize = a.shape[ax + 1..].iter().product();
+    let mut out_shape = a.shape.clone();
+    out_shape[ax] = len;
+    let av = a.values();
+    let mut data = vec![0.0; outer * len * inner];
+    for o in 0..outer {
+        let src_base = (o * a.shape[ax] + s) * inner;
+        let dst_base = o * len * inner;
+        data[dst_base..dst_base + len * inner].copy_from_slice(&av[src_base..src_base + len * inner]);
+    }
+    let inputs = if a.requires_grad && grad_enabled() { vec![Rc::clone(a)] } else { Vec::new() };
+    let full_dim = a.shape[ax];
+    let backward = move |g: &[f64]| {
+        let mut ga = vec![0.0; outer * full_dim * inner];
+        for o in 0..outer {
+            let g_base = o * len * inner;
+            let a_base = (o * full_dim + s) * inner;
+            ga[a_base..a_base + len * inner].copy_from_slice(&g[g_base..g_base + len * inner]);
+        }
+        vec![ga]
+    };
+    Ok(make(out_shape, data, inputs, Box::new(backward)))
+}
+
+/// Concatenate tensors along `axis` (all other dimensions must match).
+pub fn concat(parts: &[TensorRef], axis: i64) -> Result<TensorRef, String> {
+    let Some(first) = parts.first() else {
+        return Err("concat: needs at least one tensor".to_string());
+    };
+    let rank = first.rank();
+    if rank == 0 {
+        return Err("concat: cannot concatenate scalar tensors".to_string());
+    }
+    let ax = norm_axis(axis, rank, "concat")?;
+    let mut out_shape = first.shape.clone();
+    let mut total_axis = 0usize;
+    for p in parts {
+        if p.shape.len() != rank {
+            return Err("concat: all tensors must have the same rank".to_string());
+        }
+        for d in 0..rank {
+            if d != ax && p.shape[d] != first.shape[d] {
+                return Err(format!(
+                    "concat: shape mismatch at axis {d} ({} vs {})",
+                    first.shape[d], p.shape[d]
+                ));
+            }
+        }
+        total_axis += p.shape[ax];
+    }
+    out_shape[ax] = total_axis;
+    let outer: usize = first.shape[..ax].iter().product();
+    let inner: usize = first.shape[ax + 1..].iter().product();
+    let dims: Vec<usize> = parts.iter().map(|p| p.shape[ax]).collect();
+    let vals: Vec<Vec<f64>> = parts.iter().map(|p| p.values()).collect();
+    let mut data = vec![0.0; outer * total_axis * inner];
+    for o in 0..outer {
+        let mut col = 0usize;
+        let dst_row = o * total_axis * inner;
+        for (pi, _) in parts.iter().enumerate() {
+            let d = dims[pi];
+            let src_base = o * d * inner;
+            let dst_base = dst_row + col * inner;
+            data[dst_base..dst_base + d * inner].copy_from_slice(&vals[pi][src_base..src_base + d * inner]);
+            col += d;
+        }
+    }
+    let req: Vec<bool> = parts.iter().map(|p| p.requires_grad && grad_enabled()).collect();
+    let mut inputs = Vec::new();
+    for (p, r) in parts.iter().zip(&req) {
+        if *r {
+            inputs.push(Rc::clone(p));
+        }
+    }
+    let dims_b = dims;
+    let shapes: Vec<Vec<usize>> = parts.iter().map(|p| p.shape.clone()).collect();
+    let backward = move |g: &[f64]| {
+        let mut outs = Vec::new();
+        for pi in 0..req.len() {
+            if !req[pi] {
+                continue;
+            }
+            let d = dims_b[pi];
+            let total_elems: usize = shapes[pi].iter().product();
+            let mut ga = vec![0.0; total_elems];
+            let col: usize = dims_b[..pi].iter().sum();
+            for o in 0..outer {
+                let src_base = o * total_axis * inner + col * inner;
+                let dst_base = o * d * inner;
+                ga[dst_base..dst_base + d * inner].copy_from_slice(&g[src_base..src_base + d * inner]);
+            }
+            outs.push(ga);
+        }
+        outs
+    };
+    Ok(make(out_shape, data, inputs, Box::new(backward)))
+}
+
+/// Mean over one axis with `keepdims` semantics (the reduced axis stays as size 1,
+/// so the result broadcasts against the input).
+pub fn mean_axis(a: &TensorRef, axis: i64) -> Result<TensorRef, String> {
+    let rank = a.rank();
+    if rank == 0 {
+        return Err("mean: a scalar tensor has no axis".to_string());
+    }
+    let ax = norm_axis(axis, rank, "mean")?;
+    let n = a.shape[ax];
+    if n == 0 {
+        return Err("mean over an empty axis".to_string());
+    }
+    let outer: usize = a.shape[..ax].iter().product();
+    let inner: usize = a.shape[ax + 1..].iter().product();
+    let mut out_shape = a.shape.clone();
+    out_shape[ax] = 1;
+    let av = a.values();
+    let mut data = vec![0.0; outer * inner];
+    for o in 0..outer {
+        for k in 0..n {
+            let base = (o * n + k) * inner;
+            for i in 0..inner {
+                data[o * inner + i] += av[base + i];
+            }
+        }
+    }
+    for v in &mut data {
+        *v /= n as f64;
+    }
+    let inputs = if a.requires_grad && grad_enabled() { vec![Rc::clone(a)] } else { Vec::new() };
+    let backward = move |g: &[f64]| {
+        let mut ga = vec![0.0; outer * n * inner];
+        let share = 1.0 / n as f64;
+        for o in 0..outer {
+            for k in 0..n {
+                let base = (o * n + k) * inner;
+                for i in 0..inner {
+                    ga[base + i] = g[o * inner + i] * share;
+                }
+            }
+        }
+        vec![ga]
+    };
+    Ok(make(out_shape, data, inputs, Box::new(backward)))
+}
+
+fn unary_map(
+    a: &TensorRef,
+    f: impl Fn(f64) -> f64 + 'static,
+    df: impl Fn(f64, f64) -> f64 + 'static,
+) -> Result<TensorRef, String> {
+    let av = a.values();
+    let data: Vec<f64> = av.iter().map(|&x| f(x)).collect();
+    let grad_on = a.requires_grad && grad_enabled();
+    let inputs = if grad_on { vec![Rc::clone(a)] } else { Vec::new() };
+    let y = if grad_on { data.clone() } else { Vec::new() };
+    let backward = move |g: &[f64]| {
+        vec![g
+            .iter()
+            .zip(&av)
+            .zip(&y)
+            .map(|((&gi, &x), &out)| gi * df(x, out))
+            .collect()]
+    };
+    Ok(make(a.shape.clone(), data, inputs, Box::new(backward)))
+}
+
+/// Elementwise logistic sigmoid.
+pub fn sigmoid(a: &TensorRef) -> Result<TensorRef, String> {
+    unary_map(
+        a,
+        |x| 1.0 / (1.0 + (-x).exp()),
+        |_x, y| y * (1.0 - y),
+    )
+}
+
+/// Elementwise square root (negative inputs are an error).
+pub fn sqrt(a: &TensorRef) -> Result<TensorRef, String> {
+    if a.values().iter().any(|&x| x < 0.0) {
+        return Err("sqrt: negative value in tensor".to_string());
+    }
+    unary_map(a, |x| x.sqrt(), |_x, y| if y == 0.0 { 0.0 } else { 0.5 / y })
+}
+
+// ---------------------------------------------------------------- fused layers
+
+/// Fused RMSNorm over the last axis: `y = x / sqrt(mean(x^2) + eps) * weight`,
+/// with Vesper/MicroForge's analytical VJP (one graph node, no intermediate tensors).
+pub fn rms_norm(a: &TensorRef, weight: &TensorRef, eps: f64) -> Result<TensorRef, String> {
+    let Some(&cols) = a.shape.last() else {
+        return Err("rms_norm expects a tensor with at least one dimension".to_owned());
+    };
+    if cols == 0 {
+        return Err("rms_norm on an empty axis".to_owned());
+    }
+    if weight.shape != vec![cols] {
+        return Err(format!(
+            "rms_norm: weight {} must have shape [{cols}]",
+            fmt_shape(&weight.shape)
+        ));
+    }
+    let av = a.values();
+    let wv = weight.values();
+    let rows = av.len() / cols;
+    let a_req = a.requires_grad && grad_enabled();
+    let w_req = weight.requires_grad && grad_enabled();
+    let need = a_req || w_req;
+    let mut data = vec![0.0; av.len()];
+    let mut xhat = if need { vec![0.0; av.len()] } else { Vec::new() };
+    let mut invs = if need { vec![0.0; rows] } else { Vec::new() };
+    for r in 0..rows {
+        let base = r * cols;
+        let row = &av[base..base + cols];
+        let ms = row.iter().map(|x| x * x).sum::<f64>() / cols as f64;
+        let inv = 1.0 / (ms + eps).sqrt();
+        if need {
+            invs[r] = inv;
+        }
+        for j in 0..cols {
+            let h = row[j] * inv;
+            if need {
+                xhat[base + j] = h;
+            }
+            data[base + j] = h * wv[j];
+        }
+    }
+    let mut inputs = Vec::new();
+    if a_req {
+        inputs.push(Rc::clone(a));
+    }
+    if w_req {
+        inputs.push(Rc::clone(weight));
+    }
+    let wv_b = if a_req { wv } else { Vec::new() };
+    let backward = move |g: &[f64]| {
+        let mut out = Vec::new();
+        if a_req {
+            let mut ga = vec![0.0; av.len()];
+            for r in 0..rows {
+                let base = r * cols;
+                let mut proj = 0.0;
+                for j in 0..cols {
+                    proj += g[base + j] * wv_b[j] * xhat[base + j];
+                }
+                proj /= cols as f64;
+                let inv = invs[r];
+                for j in 0..cols {
+                    let u = g[base + j] * wv_b[j];
+                    ga[base + j] = inv * (u - xhat[base + j] * proj);
+                }
+            }
+            out.push(ga);
+        }
+        if w_req {
+            let mut gw = vec![0.0; cols];
+            for r in 0..rows {
+                let base = r * cols;
+                for j in 0..cols {
+                    gw[j] += g[base + j] * xhat[base + j];
+                }
+            }
+            out.push(gw);
+        }
+        out
+    };
+    Ok(make(a.shape.clone(), data, inputs, Box::new(backward)))
+}
+
+/// Fused RoPE on the last axis: halves `[x1, x2]` are rotated by `cos`/`sin`
+/// (each broadcastable to `x[..., :D/2]`, e.g. shape `[1, 1, T, D/2]`):
+/// `[x1*cos - x2*sin, x1*sin + x2*cos]`. `cos`/`sin` are constants.
+pub fn apply_rope(x: &TensorRef, cos: &TensorRef, sin: &TensorRef) -> Result<TensorRef, String> {
+    let Some(&d) = x.shape.last() else {
+        return Err("rope expects a tensor with at least one dimension".to_owned());
+    };
+    if d == 0 || d % 2 != 0 {
+        return Err(format!("rope: last dimension must be positive and even, got {d}"));
+    }
+    if cos.shape != sin.shape {
+        return Err(format!(
+            "rope: cos {} and sin {} must have the same shape",
+            fmt_shape(&cos.shape),
+            fmt_shape(&sin.shape)
+        ));
+    }
+    if cos.requires_grad || sin.requires_grad {
+        return Err("rope: cos/sin tables must be constants".to_owned());
+    }
+    let half = d / 2;
+    let mut full_shape = x.shape[..x.rank() - 1].to_vec();
+    full_shape.push(half);
+    let full = shape_size(&full_shape);
+    let checked = broadcast_shape(&cos.shape, &full_shape)?;
+    if checked != full_shape {
+        return Err(format!(
+            "rope: cos {} does not broadcast to {}",
+            fmt_shape(&cos.shape),
+            fmt_shape(&full_shape)
+        ));
+    }
+    let map_c = broadcast_map(&cos.shape, &full_shape);
+    let cv = cos.values();
+    let sv = sin.values();
+    let xv = x.values();
+    let x_req = x.requires_grad && grad_enabled();
+    let rows = xv.len() / d;
+    let _ = full;
+    let mut data = vec![0.0; xv.len()];
+    for r in 0..rows {
+        let base = r * d;
+        for k in 0..half {
+            let co = offset_for(&full_shape, &map_c, r * half + k);
+            let (c, sn) = (cv[co], sv[co]);
+            let x1 = xv[base + k];
+            let x2 = xv[base + half + k];
+            data[base + k] = x1 * c - x2 * sn;
+            data[base + half + k] = x1 * sn + x2 * c;
+        }
+    }
+    let inputs = if x_req { vec![Rc::clone(x)] } else { Vec::new() };
+    // The inverse rotation is the transposed rotation.
+    let backward = move |g: &[f64]| {
+        let mut gx = vec![0.0; g.len()];
+        for r in 0..rows {
+            let base = r * d;
+            for k in 0..half {
+                let co = offset_for(&full_shape, &map_c, r * half + k);
+                let (c, sn) = (cv[co], sv[co]);
+                let g1 = g[base + k];
+                let g2 = g[base + half + k];
+                gx[base + k] = g1 * c + g2 * sn;
+                gx[base + half + k] = -g1 * sn + g2 * c;
+            }
+        }
+        vec![gx]
+    };
+    Ok(make(x.shape.clone(), data, inputs, Box::new(backward)))
+}
+
+/// Fused SwiGLU MLP: `W_down(SiLU(x @ W_gateᵀ) * (x @ W_upᵀ))` for `x [..., D]`,
+/// `w_gate`/`w_up` `[H, D]`, `w_down` `[D, H]`; output keeps the shape of `x`.
+/// Forward and backward run as GEMMs with a single graph node.
+pub fn swiglu(
+    x: &TensorRef,
+    w_gate: &TensorRef,
+    w_up: &TensorRef,
+    w_down: &TensorRef,
+) -> Result<TensorRef, String> {
+    if x.rank() < 2 {
+        return Err(format!("swiglu: input must have rank >= 2, got {}", fmt_shape(&x.shape)));
+    }
+    if w_gate.rank() != 2 || w_up.rank() != 2 || w_down.rank() != 2 {
+        return Err(format!(
+            "swiglu: weights must be 2D, got {}, {}, {}",
+            fmt_shape(&w_gate.shape),
+            fmt_shape(&w_up.shape),
+            fmt_shape(&w_down.shape)
+        ));
+    }
+    let d = *x.shape.last().unwrap();
+    let n: usize = x.shape[..x.rank() - 1].iter().product();
+    let h = w_gate.shape[0];
+    if h == 0 || w_gate.shape[1] != d {
+        return Err(format!(
+            "swiglu: w_gate {} does not match input width {d}",
+            fmt_shape(&w_gate.shape)
+        ));
+    }
+    if w_up.shape != w_gate.shape {
+        return Err(format!(
+            "swiglu: w_up {} must match w_gate {}",
+            fmt_shape(&w_up.shape),
+            fmt_shape(&w_gate.shape)
+        ));
+    }
+    if w_down.shape != vec![d, h] {
+        return Err(format!(
+            "swiglu: w_down {} must have shape [{d}, {h}]",
+            fmt_shape(&w_down.shape)
+        ));
+    }
+    let xv = x.values();
+    let wg = w_gate.values();
+    let wu = w_up.values();
+    let wdv = w_down.values();
+    let mut gt = vec![0.0; d * h];
+    crate::gemm::transpose_into(&wg, h, d, &mut gt);
+    let mut ut = vec![0.0; d * h];
+    crate::gemm::transpose_into(&wu, h, d, &mut ut);
+    let mut wt = vec![0.0; h * d];
+    crate::gemm::transpose_into(&wdv, d, h, &mut wt);
+    let mut gate = vec![0.0; n * h];
+    crate::gemm::matmul(&xv, n, d, &gt, h, &mut gate);
+    let mut up = vec![0.0; n * h];
+    crate::gemm::matmul(&xv, n, d, &ut, h, &mut up);
+    let mut sil = vec![0.0; n * h];
+    let mut hmat = vec![0.0; n * h];
+    for i in 0..n * h {
+        let sig = 1.0 / (1.0 + (-gate[i]).exp());
+        sil[i] = gate[i] * sig;
+        hmat[i] = sil[i] * up[i];
+    }
+    let mut data = vec![0.0; n * d];
+    crate::gemm::matmul(&hmat, n, h, &wt, d, &mut data);
+    let x_req = x.requires_grad && grad_enabled();
+    let g_req = w_gate.requires_grad && grad_enabled();
+    let u_req = w_up.requires_grad && grad_enabled();
+    let d_req = w_down.requires_grad && grad_enabled();
+    let mut inputs = Vec::new();
+    if x_req {
+        inputs.push(Rc::clone(x));
+    }
+    if g_req {
+        inputs.push(Rc::clone(w_gate));
+    }
+    if u_req {
+        inputs.push(Rc::clone(w_up));
+    }
+    if d_req {
+        inputs.push(Rc::clone(w_down));
+    }
+    let any_act = x_req || g_req || u_req;
+    let xv_b = if g_req || u_req { xv } else { Vec::new() };
+    let wg_b = if x_req { wg } else { Vec::new() };
+    let wu_b = if x_req { wu } else { Vec::new() };
+    let wd_b = if any_act { wdv } else { Vec::new() };
+    let hmat_b = if d_req { hmat } else { Vec::new() };
+    let backward = move |g: &[f64]| {
+        let mut out = Vec::new();
+        if any_act {
+            let mut dh = vec![0.0; n * h];
+            crate::gemm::matmul(g, n, d, &wd_b, h, &mut dh);
+            let mut da = vec![0.0; n * h];
+            let mut du = vec![0.0; n * h];
+            for i in 0..n * h {
+                let sig = 1.0 / (1.0 + (-gate[i]).exp());
+                let dsilu = sig * (1.0 + gate[i] * (1.0 - sig));
+                da[i] = dh[i] * up[i] * dsilu;
+                du[i] = dh[i] * sil[i];
+            }
+            if x_req {
+                let mut gx = vec![0.0; n * d];
+                let mut tmp = vec![0.0; n * d];
+                crate::gemm::matmul(&da, n, h, &wg_b, d, &mut gx);
+                crate::gemm::matmul(&du, n, h, &wu_b, d, &mut tmp);
+                for (a, b) in gx.iter_mut().zip(&tmp) {
+                    *a += *b;
+                }
+                out.push(gx);
+            }
+            if g_req {
+                let mut at = vec![0.0; h * n];
+                crate::gemm::transpose_into(&da, n, h, &mut at);
+                let mut dwg = vec![0.0; h * d];
+                crate::gemm::matmul(&at, h, n, &xv_b, d, &mut dwg);
+                out.push(dwg);
+            }
+            if u_req {
+                let mut ut = vec![0.0; h * n];
+                crate::gemm::transpose_into(&du, n, h, &mut ut);
+                let mut dwu = vec![0.0; h * d];
+                crate::gemm::matmul(&ut, h, n, &xv_b, d, &mut dwu);
+                out.push(dwu);
+            }
+        }
+        if d_req {
+            let mut gt = vec![0.0; d * n];
+            crate::gemm::transpose_into(g, n, d, &mut gt);
+            let mut dwd = vec![0.0; d * h];
+            crate::gemm::matmul(&gt, d, n, &hmat_b, h, &mut dwd);
+            out.push(dwd);
+        }
+        out
+    };
+    Ok(make(x.shape.clone(), data, inputs, Box::new(backward)))
+}
+
+// ---------------------------------------------------------------- in-place optimizer steps
+
+/// `p -= lr * g` in place, keeping the parameter's storage type.
+pub fn sgd_in_place(p: &TensorRef, g: &TensorRef, lr: f64) -> Result<(), String> {
+    if p.shape != g.shape {
+        return Err(format!(
+            "sgd: gradient shape {} does not match parameter shape {}",
+            fmt_shape(&g.shape),
+            fmt_shape(&p.shape)
+        ));
+    }
+    let p_is_f32 = matches!(&*p.data.borrow(), Storage::F32(_));
+    let g_is_f32 = matches!(&*g.data.borrow(), Storage::F32(_));
+    if !p_is_f32 && !g_is_f32 {
+        let mut pd = p.data.borrow_mut();
+        let gd = g.data.borrow();
+        if let (Storage::F64(pv), Storage::F64(gv)) = (&mut *pd, &*gd) {
+            for (pv, gv) in pv.iter_mut().zip(gv) {
+                *pv -= lr * gv;
+            }
+            return Ok(());
+        }
+    }
+    if p_is_f32 && g_is_f32 {
+        let mut pd = p.data.borrow_mut();
+        let gd = g.data.borrow();
+        if let (Storage::F32(pv), Storage::F32(gv)) = (&mut *pd, &*gd) {
+            let lrf = lr as f32;
+            for (pv, gv) in pv.iter_mut().zip(gv) {
+                *pv -= lrf * gv;
+            }
+            return Ok(());
+        }
+    }
+    let gv = g.values();
+    let pv = p.values();
+    let new: Vec<f64> = pv.iter().zip(&gv).map(|(p, g)| p - lr * g).collect();
+    p.set_values(new);
+    Ok(())
+}
+
+/// In-place AdamW step (decoupled weight decay on all parameters, matching
+/// `nn.step`): updates `p`, `m`, `v` without allocating new vectors.
+#[allow(clippy::too_many_arguments)]
+pub fn adamw_in_place(
+    p: &TensorRef,
+    g: &TensorRef,
+    m: &TensorRef,
+    v: &TensorRef,
+    lr: f64,
+    weight_decay: f64,
+    beta1: f64,
+    beta2: f64,
+    step: i64,
+    eps: f64,
+) -> Result<(), String> {
+    if p.shape != g.shape {
+        return Err(format!(
+            "adamw: gradient shape {} does not match parameter shape {}",
+            fmt_shape(&g.shape),
+            fmt_shape(&p.shape)
+        ));
+    }
+    let bias1 = 1.0 - beta1.powi(step as i32);
+    let bias2 = 1.0 - beta2.powi(step as i32);
+    let kind_f32 = |t: &TensorRef| matches!(&*t.data.borrow(), Storage::F32(_));
+    let (p32, g32, m32, v32) = (kind_f32(p), kind_f32(g), kind_f32(m), kind_f32(v));
+    if !p32 && !g32 && !m32 && !v32 {
+        let mut pd = p.data.borrow_mut();
+        let gd = g.data.borrow();
+        let mut md = m.data.borrow_mut();
+        let mut vd = v.data.borrow_mut();
+        if let (Storage::F64(pv), Storage::F64(gv), Storage::F64(mv), Storage::F64(vv)) =
+            (&mut *pd, &*gd, &mut *md, &mut *vd)
+        {
+            for i in 0..pv.len() {
+                let gi = gv[i];
+                let mj = beta1 * mv[i] + (1.0 - beta1) * gi;
+                let vj = beta2 * vv[i] + (1.0 - beta2) * gi * gi;
+                let m_hat = mj / bias1;
+                let v_hat = vj / bias2;
+                let decayed = pv[i] * (1.0 - lr * weight_decay);
+                pv[i] = decayed - lr * m_hat / (v_hat.sqrt() + eps);
+                mv[i] = mj;
+                vv[i] = vj;
+            }
+            return Ok(());
+        }
+    }
+    if p32 && g32 && m32 && v32 {
+        let mut pd = p.data.borrow_mut();
+        let gd = g.data.borrow();
+        let mut md = m.data.borrow_mut();
+        let mut vd = v.data.borrow_mut();
+        if let (Storage::F32(pv), Storage::F32(gv), Storage::F32(mv), Storage::F32(vv)) =
+            (&mut *pd, &*gd, &mut *md, &mut *vd)
+        {
+            for i in 0..pv.len() {
+                let gi = gv[i] as f64;
+                let mj = beta1 * mv[i] as f64 + (1.0 - beta1) * gi;
+                let vj = beta2 * vv[i] as f64 + (1.0 - beta2) * gi * gi;
+                let m_hat = mj / bias1;
+                let v_hat = vj / bias2;
+                let decayed = pv[i] as f64 * (1.0 - lr * weight_decay);
+                pv[i] = (decayed - lr * m_hat / (v_hat.sqrt() + eps)) as f32;
+                mv[i] = mj as f32;
+                vv[i] = vj as f32;
+            }
+            return Ok(());
+        }
+    }
+    // Mixed storage fallback.
+    let pv = p.values();
+    let gv = g.values();
+    let mv = m.values();
+    let vv = v.values();
+    let mut new_p = Vec::with_capacity(pv.len());
+    let mut new_m = Vec::with_capacity(pv.len());
+    let mut new_v = Vec::with_capacity(pv.len());
+    for i in 0..pv.len() {
+        let gi = gv[i];
+        let mj = beta1 * mv[i] + (1.0 - beta1) * gi;
+        let vj = beta2 * vv[i] + (1.0 - beta2) * gi * gi;
+        let m_hat = mj / bias1;
+        let v_hat = vj / bias2;
+        let decayed = pv[i] * (1.0 - lr * weight_decay);
+        new_p.push(decayed - lr * m_hat / (v_hat.sqrt() + eps));
+        new_m.push(mj);
+        new_v.push(vj);
+    }
+    p.set_values(new_p);
+    m.set_values(new_m);
+    v.set_values(new_v);
+    Ok(())
+}
+
 // ---------------------------------------------------------------- deterministic RNG
 
 /// SplitMix64, shared by parameter initialisation and `nn.randperm`.
@@ -2232,5 +2885,187 @@ mod layer_tests {
         assert!(y0.values().iter().all(|v| (*v - 1.0).abs() < 1e-12));
         assert!(dropout(&x, 1.0, &mut Rng::new(1)).is_err());
         assert!(dropout(&x, -0.1, &mut Rng::new(1)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod arch_ops_tests {
+    use super::*;
+
+    fn loss_of(t: &TensorRef) -> TensorRef {
+        let s = slice_axis(t, 1, 1, 3).unwrap(); // [2, 2]
+        let a = mul(&s, &s).unwrap();
+        let cat = concat(&[a.clone(), a], -1).unwrap(); // [2, 4]
+        let m = mean_axis(&cat, 1).unwrap(); // [2, 1]
+        let g = sigmoid(&cat).unwrap();
+        let shifted = add(&cat, &constant(vec![2, 4], vec![2.0; 8]).unwrap()).unwrap();
+        let r = sqrt(&shifted).unwrap();
+        let out = add(&mul(&g, &r).unwrap(), &m).unwrap();
+        let w = constant(vec![2, 4], vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8]).unwrap();
+        mul(&out, &w).unwrap()
+    }
+
+    #[test]
+    fn custom_arch_ops_gradcheck() {
+        let xv = vec![0.5, -0.25, 1.0, 0.75, -0.5, 0.1, 0.3, -0.2];
+        let x = param(vec![2, 4], xv.clone()).unwrap();
+        let loss = loss_of(&x);
+        let grads = grad(&loss, &[x.clone()]).unwrap();
+        let eps = 1e-6;
+        for i in 0..xv.len() {
+            let mut plus = xv.clone();
+            plus[i] += eps;
+            let mut minus = xv.clone();
+            minus[i] -= eps;
+            let ep = constant(vec![2, 4], plus).unwrap();
+            let em = constant(vec![2, 4], minus).unwrap();
+            let numeric = (loss_of(&ep).values().iter().sum::<f64>() - loss_of(&em).values().iter().sum::<f64>()) / (2.0 * eps);
+            let analytic = grads[0].values()[i];
+            assert!((numeric - analytic).abs() < 1e-5, "index {i}: analytic {analytic} vs numeric {numeric}");
+        }
+    }
+
+    #[test]
+    fn custom_arch_ops_shapes_and_errors() {
+        let t = constant(vec![2, 3, 4], (0..24).map(|i| i as f64).collect()).unwrap();
+        let s = slice_axis(&t, -1, 1, 3).unwrap();
+        assert_eq!(s.shape, vec![2, 3, 2]);
+        assert_eq!(s.values()[0], 1.0);
+        let m = mean_axis(&t, 0).unwrap();
+        assert_eq!(m.shape, vec![1, 3, 4]);
+        assert!((m.values()[0] - 6.0).abs() < 1e-12);
+        let c = concat(&[s.clone(), s], 2).unwrap();
+        assert_eq!(c.shape, vec![2, 3, 4]);
+        assert!(concat(&[t.clone(), constant(vec![2, 2, 4], vec![0.0; 16]).unwrap()], 2).is_err());
+        assert!(sqrt(&constant(vec![1], vec![-1.0]).unwrap()).is_err());
+        assert!(slice_axis(&t, 5, 0, 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod fused_layer_tests {
+    use super::*;
+
+    fn sum_mul(t: &TensorRef, w: &[f64]) -> TensorRef {
+        let wt = constant(t.shape.clone(), w.to_vec()).unwrap();
+        mul(t, &wt).unwrap()
+    }
+
+    #[test]
+    fn fused_rms_norm_rope_swiglu_match_reference_graphs() {
+        // ---- rms_norm ----
+        let xv = vec![0.5, -0.25, 1.0, 0.75, -0.5, 0.1];
+        let wv = vec![1.1, 0.9, 1.3];
+        let x = param(vec![2, 3], xv.clone()).unwrap();
+        let w = param(vec![3], wv.clone()).unwrap();
+        let eps = 1e-5;
+        let fused = rms_norm(&x, &w, eps).unwrap();
+        let ms = mean_axis(&mul(&x, &x).unwrap(), -1).unwrap();
+        let shifted = add(&ms, &scalar(eps)).unwrap();
+        let denom = sqrt(&shifted).unwrap();
+        let reference = mul(&div(&x, &denom).unwrap(), &w).unwrap();
+        for (a, b) in fused.values().iter().zip(&reference.values()) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+        let ow = vec![0.2, -0.3, 0.5, 0.7, -0.1, 0.4];
+        let gf = grad(&sum_mul(&fused, &ow), &[x.clone(), w.clone()]).unwrap();
+        let gr = grad(&sum_mul(&reference, &ow), &[x.clone(), w.clone()]).unwrap();
+        for (f, r) in gf.iter().zip(&gr) {
+            for (a, b) in f.values().iter().zip(&r.values()) {
+                assert!((a - b).abs() < 1e-12, "rms_norm grad {a} vs {b}");
+            }
+        }
+
+        // ---- rope (with broadcasting cos/sin [1, half]) ----
+        let xv = vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.6, -0.7, 0.8];
+        let cv = vec![0.8, 0.6];
+        let sv = vec![0.6, 0.9];
+        let x = param(vec![2, 4], xv.clone()).unwrap();
+        let cos_t = constant(vec![1, 2], cv.clone()).unwrap();
+        let sin_t = constant(vec![1, 2], sv.clone()).unwrap();
+        let fused = apply_rope(&x, &cos_t, &sin_t).unwrap();
+        let x1 = slice_axis(&x, 1, 0, 2).unwrap();
+        let x2 = slice_axis(&x, 1, 2, 4).unwrap();
+        let first = sub(&mul(&x1, &cos_t).unwrap(), &mul(&x2, &sin_t).unwrap()).unwrap();
+        let second = add(&mul(&x1, &sin_t).unwrap(), &mul(&x2, &cos_t).unwrap()).unwrap();
+        let reference = concat(&[first, second], 1).unwrap();
+        for (a, b) in fused.values().iter().zip(&reference.values()) {
+            assert!((a - b).abs() < 1e-12, "rope {a} vs {b}");
+        }
+        let ow = vec![0.2, -0.3, 0.5, 0.7, -0.1, 0.4, 0.6, -0.8];
+        let gf = grad(&sum_mul(&fused, &ow), &[x.clone()]).unwrap();
+        let gr = grad(&sum_mul(&reference, &ow), &[x.clone()]).unwrap();
+        for (a, b) in gf[0].values().iter().zip(&gr[0].values()) {
+            assert!((a - b).abs() < 1e-12, "rope grad {a} vs {b}");
+        }
+
+        // ---- swiglu ----
+        let xv = vec![0.5, -0.25, 1.0, 0.75, -0.5, 0.1];
+        let wg = vec![0.2, -0.4, 0.6, -0.1, 0.3, 0.5, -0.6, 0.2, 0.1, -0.3, 0.7, 0.4];
+        let wu = vec![0.1, 0.2, -0.3, 0.4, -0.5, 0.6, 0.3, -0.2, 0.5, -0.1, 0.2, 0.7];
+        let wd = vec![0.3, -0.2, 0.5, 0.1, -0.4, 0.6, -0.7, 0.2, 0.8, -0.1, 0.4, 0.3];
+        let x = param(vec![2, 3], xv.clone()).unwrap();
+        let g = param(vec![4, 3], wg.clone()).unwrap();
+        let u = param(vec![4, 3], wu.clone()).unwrap();
+        let d = param(vec![3, 4], wd.clone()).unwrap();
+        let fused = swiglu(&x, &g, &u, &d).unwrap();
+        let gate = matmul_t(&x, &g).unwrap();
+        let up = matmul_t(&x, &u).unwrap();
+        let h = mul(&mul(&gate, &sigmoid(&gate).unwrap()).unwrap(), &up).unwrap();
+        let reference = matmul_t(&h, &d).unwrap();
+        for (a, b) in fused.values().iter().zip(&reference.values()) {
+            assert!((a - b).abs() < 1e-12, "swiglu {a} vs {b}");
+        }
+        let ow = vec![0.2, -0.3, 0.5, 0.7, -0.1, 0.4];
+        let params = [x.clone(), g.clone(), u.clone(), d.clone()];
+        let gf = grad(&sum_mul(&fused, &ow), &params).unwrap();
+        let gr = grad(&sum_mul(&reference, &ow), &params).unwrap();
+        for (fi, ri) in gf.iter().zip(&gr) {
+            for (a, b) in fi.values().iter().zip(&ri.values()) {
+                assert!((a - b).abs() < 1e-12, "swiglu grad {a} vs {b}");
+            }
+        }
+        // wrong shapes are rejected
+        assert!(swiglu(&x, &g, &param(vec![2, 3], vec![0.0; 6]).unwrap(), &d).is_err());
+    }
+
+    #[test]
+    fn inplace_optimizers_match_reference_updates() {
+        let init_p = vec![0.5, -1.0, 0.25, 0.75];
+        let gv = vec![0.1, -0.2, 0.3, 0.4];
+        // SGD
+        let p = param(vec![4], init_p.clone()).unwrap();
+        let g = constant(vec![4], gv.clone()).unwrap();
+        sgd_in_place(&p, &g, 0.1).unwrap();
+        for (v, (p0, g0)) in p.values().iter().zip(init_p.iter().zip(&gv)) {
+            assert!((v - (p0 - 0.1 * g0)).abs() < 1e-12);
+        }
+        // AdamW
+        let p = param(vec![2, 2], init_p.clone()).unwrap();
+        let g = constant(vec![2, 2], gv.clone()).unwrap();
+        let m = param(vec![2, 2], vec![0.0; 4]).unwrap();
+        let v = param(vec![2, 2], vec![0.0; 4]).unwrap();
+        let (lr, wd, b1, b2, step, eps) = (0.01, 0.01, 0.9_f64, 0.999_f64, 1_i64, 1e-8_f64);
+        adamw_in_place(&p, &g, &m, &v, lr, wd, b1, b2, step, eps).unwrap();
+        let bias1 = 1.0 - b1.powi(step as i32);
+        let bias2 = 1.0 - b2.powi(step as i32);
+        for i in 0..4 {
+            let gi = gv[i];
+            let mj = b1 * 0.0 + (1.0 - b1) * gi;
+            let vj = b2 * 0.0 + (1.0 - b2) * gi * gi;
+            let expect_p = init_p[i] * (1.0 - lr * wd) - lr * (mj / bias1) / ((vj / bias2).sqrt() + eps);
+            assert!((p.values()[i] - expect_p).abs() < 1e-12);
+            assert!((m.values()[i] - mj).abs() < 1e-12);
+            assert!((v.values()[i] - vj).abs() < 1e-12);
+        }
+        // f32 storage path
+        set_f32_mode(true);
+        let p32 = param(vec![4], init_p.clone()).unwrap();
+        let g32 = constant(vec![4], gv.clone()).unwrap();
+        sgd_in_place(&p32, &g32, 0.1).unwrap();
+        set_f32_mode(false);
+        for (v, (p0, g0)) in p32.values().iter().zip(init_p.iter().zip(&gv)) {
+            assert!((v - (p0 - 0.1 * g0)).abs() < 1e-6);
+        }
     }
 }

@@ -381,6 +381,61 @@ Rust 后端：Candle + CUDA（线代 / 卷积 / attention / 归约）
 2. **类型化空洞 `??` + 全量错误带修复建议** —— 把编译器和 LLM 的协作界面做细
 3. **语法约束解码 + 修复语料** —— 让 Vesper 小模型稳定产出 gloam，再用检查/测试反向验证
 
+## 性能优化（剩余项，2027-01 复盘）
+
+> 已完成：日志模板 DP 匹配 + 模板缓存、`unique`/`join` 原生化、`GEMM` AVX2+FMA（f64/f32）+ 线程、融合 `linear`、`without_grad`/因果 mask 缓存、`for` 循环无闭包时复用作用域、函数调用快速路径 + 环境池化、`nn.f32()` 存储模式、`std/regex` Pike VM。以下为实测仍落后的点，按收益排序。
+
+### Vesper GPT 训练对比记录（Gloam vs Python micro_forge，2027-01-02）
+
+- 同一配置（vocab 48、2 层、dim 48、4 头 / 2 KV 头 GQA、FFN 96、max_seq 80）、22 条问答语料、全量小批量 AdamW + cosine-warmup、100 epoch：
+  - loss：Gloam f64 `3.8757 → 0.0586`；Gloam f32 `3.8757 → 0.0585`；Python micro_forge `3.8687 → 0.0597`
+  - 8/8 问答输出一致（如 `what is gloam?` → `gloam is a small scripting language.`）
+  - 训练耗时：Gloam f64 24.3 s → **9.5 s**（融合算子 + 零拷贝 reshape + 原地 AdamW 后）；Gloam f32 11.85 s → **8.9 s**；Python micro_forge **11.46 s**
+  - `ask` 8 问（含启动 + 加载 0.9 MB JSON）：Gloam 0.36 s；Python 仅生成 0.41 s
+- 相关文件：`examples/vesper_gpt_lib.glm`、`examples/vesper_gpt.glm`、`F:/AI/Vesper/forge/micro_forge.py`
+
+### 解释器 / 运行时
+
+- [ ] **`while` / 块作用域复用**：`while` 带 `let` 的循环体仍每轮 `PushScope` 分配环境（实测 200 万轮 370 ms vs Python 192 ms，0.52×）；把 `for` 的 `block_has_closure` 复用逻辑套用到 `while`/`if` 的 `own_scope`（`src/compile.rs`、`src/interp.rs`）
+- [ ] **高阶函数原生化**：`sort_by`（2 万条带比较闭包 129 ms vs Python 36 ms，0.28×）、`map`/`filter`/`reduce` 仍是 Gloam prelude 实现，每元素一次 VM 闭包调用、`sort_by` 每次 `slice` 复制列表；需要让原生函数能回调 Gloam 闭包（给 `NativeFn` 加解释器句柄/专用调用约定），保留稳定排序语义
+- [ ] **`for x in list` 免快照**：`iter_items` 对整个 list `borrow().clone()`（10 万元素约 0.8 MB 复制）；纯遍历且循环体不修改原列表时按索引迭代，或写时复制
+- [ ] **常量折叠 + 死代码消除**：单表达式函数尾部 `Return` 后多余的 `Nil`/`Return`；常量算术/字符串拼接、常量 `if` 折叠（`src/compile.rs`）
+- [ ] **闭包捕获扁平化**：跨作用域 `Load/Store` 逐层 `RefCell::borrow()` 递归；编译期把外层变量捕获进闭包自身槽位（fib 已基本追平 46.7 vs 41.9 ms，嵌套闭包仍可再快）
+- [ ] **release 构建调优**：`Cargo.toml` 加 `[profile.release] lto = "thin", codegen-units = 1`（预计跨模块内联再拿 5–10%，需回归测试确认）
+
+### 张量 / 训练
+
+> 2027-01-02 已完成：融合 `nn.rms_norm` / `nn.rope` / `nn.swiglu`（解析 VJP，单图节点）、零拷贝 `reshape`（共享 `Rc<RefCell<Storage>>`）、`nn.step` 的 SGD/AdamW 原地更新（`sgd_in_place` / `adamw_in_place`，f64/f32 快速路径 + 混合回退）。GPU 侧已补 Vesper 架构层（`gpu.rms_norm` / `gpu.vesper_block`（RMSNorm+GQA+RoPE+SwiGLU）/ `gpu.tied_head`），`examples/vesper_gpt_gpu.glm` 在 RTX 4070 Laptop 上训练 QA 模型 250 epoch（loss 3.89 → 0.04，8/8 问答正确，约 8.5 s）；GPU 侧性能优化（mask 缓存、foreach/融合 kernel、bf16、generate 免建图）仍待做。Vesper GPT 问答模型（22 条语料、100 epoch）训练时间：f64 24.3 s → 9.5 s，f32 11.85 s → 8.9 s（Python micro_forge 同配置为 11.46 s，Gloam f64 现已快约 1.2×）；loss 0.0586 与对照 0.0597 基本一致，8/8 问答输出相同。
+
+- [ ] **f32 模式下逐元素算子直算 f32**：融合算子与逐元素算子仍 `values()` 扩成 f64 计算、`raw()` 再转回 f32；给 LayerNorm/RMSNorm/GELU/softmax/残差加法/融合算子加 f32 内核或泛型 dtype（当前小模型上 f32 训练只比 f64 快约 6%）
+- [ ] **融合 `layer_norm` / `gelu` / `silu` / 残差加法**：`rms_norm`/`rope`/`swiglu` 已融合；`nn` 内置的标准层（`layer_norm`、`gelu`、`transformer_block` 的残差/FFN）与 backward 中 `values()` 克隆仍可改成融合 + 借 `RefCell` 切片（中等 Transformer 5 步：gloam f32 0.157 s vs PyTorch 0.02–0.08 s）
+- [ ] **零拷贝 `permute`**：`reshape` 已零拷贝；`permute` 仍复制整块（注意力里 `[B,T,H,Dh] ↔ [B,H,T,Dh]` 每层两次），可做 stride 视图 / 延迟物化
+- [ ] **`batched_matmul` 按 batch 并行**：注意力里 B×H 个小矩阵目前串行逐 batch 调用
+- [x] **`nn.step` AdamW 原地更新**：`adamw_in_place`/`sgd_in_place` 直接借 `RefCell` 原地更新 p/m/v，不再每参数每步分配 6 个 Vec
+- [ ] **`nn.generate` KV-Cache**：每 token 重算整个前缀 O(T²) 前向，降到每 token O(1) 层计算；CPU 先做，`vesper_gpt.glm` 这类自定义架构也可复用（也可用于自定义 GQA 注意力）
+- [ ] **GPU 侧**：因果 mask 缓存（避免每步重建上传）、optimizer foreach/融合 kernel、bf16、`gpu.generate` 免建图（需要 CUDA 工具链验证）
+- [ ] **`std/nn` 补充算子**：`nn.sum`（回归 MSE 标量损失）、MoE 需要的 top-k/gather/scatter、逐通道 fake-quant（QAT/LoRA 移植 Vesper 特性时用）
+- [ ] **融合 GQA 因果注意力**：当前自定义架构注意力仍是 `slice/reshape/permute/batched_matmul/softmax + 显式 T×T mask` 多个节点，可提供 `nn.causal_attention(q,k,v)` 融合前向/反向（等价 FlashAttention 分块）
+
+### 正则 / 文本
+
+- [ ] **正则逐行快速路径**：10 万行 `regex.is_match` 198 ms vs Python `re.match` 73 ms（0.37×）；每行 `chars().collect()` + 重新跑 PikeVM，可加字面前缀/锚点预过滤（`memmem`/`contains`）、ASCII 字节路径
+- [ ] **大文件流式读取**：`read_lines`/`read_text`/`read_jsonl` 整文件入内存；配合语言层迭代器协议/生成器
+- [ ] **格式化缓冲复用**：f-string/`@fmt` 每次中间 String/Vec 分配
+
+### 工具链 / 标准库 / AI 层（非性能）
+
+- [ ] 语言语义：`defer`/`finally` 与结构化错误类型、模块命名空间/显式导出、effect/`secret`/taint 标注、`??` 类型化空洞、值模式守卫 `pattern if cond =>` 与 `|` 或模式
+- [ ] 工具链：`gloam fmt`、`gloam test`、`gloam doc --json`、LSP/编辑器、`--trace` 轨迹回放、`--inspect` 调试
+- [ ] 标准库：`std/fs` 目录遍历/stat/rename、`std/http`、`std/encoding`、`std/random`、`std/toml`、时区、`std/csv` 写/流式
+- [ ] AI 层：`ai.rs` 的 `bump()` 每次调用读改写 `growth.json`、provider 流式输出/重定向、`ai.classify` 子串兜底误匹配
+
+### 如果只做三件
+
+1. `while`/块作用域复用 + 高阶函数原生化（补上目前对 Python 仅剩的两个明显慢点）
+2. f32 融合逐元素算子 + 零拷贝 reshape/permute + AdamW 原地更新（把中等模型训练拉近 PyTorch）
+3. KV-Cache 生成（CPU 侧先做）
+
 ## 相关文件
 
 - 语言核心：`src/lexer.rs`、`src/parser.rs`、`src/ast.rs`、`src/types.rs`、`src/resolve.rs`、`src/compile.rs`、`src/vm.rs`、`src/interp.rs`

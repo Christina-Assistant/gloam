@@ -1,0 +1,141 @@
+// Vesper 风格 GPT 的 GPU 训练 / 问答（需要 --features cuda 构建的 gloam，例如 scripts/build_cuda.bat）。
+// 架构与 examples/vesper_gpt_lib.glm 相同：RMSNorm + GQA + RoPE + SwiGLU + 权重共享 + 因果注意力，
+// 但全部在 GPU（std/gpu，Candle CUDA f32）上训练；数据、分词器、超参与 CPU 版一致。
+// 用法：gloam examples/vesper_gpt_gpu.glm
+import "vesper_gpt_lib.glm";
+import "std/gpu";
+
+fn gpu_answer(net, tok, question: str, max_new: int) -> str {
+    let ids = vg_encode(tok, "q: " + vg_sanitize(tok, lower(question)) + "\na: ");
+    // 不能超过 RoPE 表的长度（MAX_SEQ，96）
+    let room = 96 - len(ids);
+    if max_new > room {
+        max_new = room;
+    }
+    let prompt = gpu.from_list([ids]);
+    let out = gpu.generate(net, prompt, max_new, 0.0, 0);
+    let tail = slice(out, len(ids), len(out));
+    let text = vg_decode(tok, tail);
+    let cut = find(text, "\n");
+    if cut >= 0 {
+        return slice(text, 0, cut);
+    }
+    return text;
+}
+
+fn run_gpu() {
+    let pairs = vg_qa_pairs();
+    let texts = [];
+    for p in pairs {
+        texts.push("q: " + p[0] + "\na: " + p[1] + "\n");
+    }
+    texts.push(vg_alphabet_seed());
+    let tok = vg_build_tokenizer(texts);
+    let V = len(tok["itos"]);
+    let DIM = 48;
+    let LAYERS = 2;
+    let HEADS = 4;
+    let KV_HEADS = 2;
+    let FF = 96;
+    let MAX_SEQ = 96;
+    print(f"vocab {V}, pairs {len(pairs)}");
+
+    // 把全部样本 padding 到同一长度，拼成一个 [22, 80] 的整批；padding 位置用空格作为目标
+    let encoded = [];
+    let max_len = 1;
+    for t in texts {
+        let ids = vg_encode(tok, t);
+        encoded.push(ids);
+        if len(ids) - 1 > max_len {
+            max_len = len(ids) - 1;
+        }
+    }
+    if max_len > MAX_SEQ {
+        max_len = MAX_SEQ;
+    }
+    let pad_id = tok["stoi"][" "];
+    let xs = [];
+    let ys = [];
+    for ids in encoded {
+        let L = len(ids);
+        let inp = [];
+        for i in 0..max_len {
+            if i < L - 1 {
+                inp.push(ids[i]);
+            } else {
+                inp.push(pad_id);
+            }
+        }
+        xs.push(inp);
+        for i in 0..max_len {
+            if i < L - 1 {
+                ys.push(ids[i + 1]);
+            } else {
+                ys.push(pad_id);
+            }
+        }
+    }
+    let x = gpu.from_list(xs);
+    let y = gpu.from_list(ys);
+
+    gpu.set_seed(1234);
+    let emb = gpu.embed(V, DIM);
+    let layers = [emb];
+    for l in 0..LAYERS {
+        layers.push(gpu.vesper_block(DIM, HEADS, KV_HEADS, FF, true, MAX_SEQ));
+    }
+    layers.push(gpu.rms_norm(DIM));
+    layers.push(gpu.tied_head(emb));
+    let net = gpu.net(layers);
+    let params = gpu.trainable(net);
+    print("gpu params:", len(params), "batch tokens:", len(xs) * max_len);
+
+    let opt = gpu.opt_adamw(params, 0.02, 0.01);
+    let first = 0.0;
+    let last = 0.0;
+    let epochs = 250;
+    for epoch in 0..epochs {
+        let frac = to_float(epoch) / to_float(epochs);
+        let lr = 0.02;
+        if epoch < 5 {
+            lr = 0.02 * to_float(epoch + 1) / 5.0;
+        } else {
+            let progress = (frac - 5.0 / to_float(epochs)) / (1.0 - 5.0 / to_float(epochs));
+            lr = 0.02 * 0.05 + 0.5 * 0.02 * 0.95 * (1.0 + cos(3.141592653589793 * progress));
+        }
+        gpu.set_lr(opt, lr);
+        let logits = gpu.fwd(net, x);
+        let loss = gpu.loss(logits, y);
+        gpu.update(opt, loss);
+        let val = gpu.value(loss);
+        if epoch == 0 {
+            first = val;
+        }
+        last = val;
+        if epoch == 0 || epoch == epochs - 1 || (epoch + 1) % 50 == 0 {
+            print(f"epoch {epoch + 1}/{epochs}  loss {val:.4f}  lr {lr:.4f}");
+        }
+    }
+    print(f"gpu train done: loss {first:.4f} -> {last:.4f}");
+
+    let qs = [
+        "what is vesper?",
+        "what is gloam?",
+        "which layers does vesper gpt use?",
+        "what is gqa?",
+        "what is the capital of france?",
+        "how do you ask vesper gpt?",
+        "say hello.",
+        "are you local?",
+    ];
+    for q in qs {
+        print("Q:", q);
+        print("A:", gpu_answer(net, tok, q, 48));
+    }
+}
+
+if gpu.available() {
+    run_gpu();
+} else {
+    print("CUDA not available: rebuild with `cargo build --release --features cuda` (or scripts/build_cuda.bat)");
+}

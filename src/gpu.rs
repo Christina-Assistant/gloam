@@ -975,7 +975,7 @@ pub(crate) fn builtin_pos_embed(args: &[Value]) -> Result<Value, String> {
 }
 
 fn check_gpu_layer(layer: &Value) -> Result<Value, String> {
-    const KINDS: [&str; 14] = [
+    const KINDS: [&str; 17] = [
         "linear",
         "conv2d",
         "embedding",
@@ -990,6 +990,9 @@ fn check_gpu_layer(layer: &Value) -> Result<Value, String> {
         "tanh",
         "gelu",
         "softmax",
+        "rms_norm",
+        "vesper_block",
+        "tied_head",
     ];
     match layer {
         Value::Str(name) => match &**name {
@@ -1070,6 +1073,20 @@ fn apply_gpu_layer(layer: &Value, x: &GpuTensor) -> Result<GpuTensor, String> {
             }
         }
         "flatten" => x.flatten_batch(),
+        "rms_norm" => {
+            let weight = gpu_arg("gpu.fwd", &get_field(layer, "weight").ok_or("gpu.fwd: rms_norm layer has no 'weight'")?)?;
+            let eps = match get_field(layer, "eps") {
+                Some(Value::Float(e)) => e,
+                Some(Value::Int(n)) => n as f64,
+                _ => 1e-6,
+            };
+            x.rms_norm_apply(&weight, eps)
+        }
+        "vesper_block" => apply_gpu_vesper_block(layer, x),
+        "tied_head" => {
+            let weight = gpu_arg("gpu.fwd", &get_field(layer, "weight").ok_or("gpu.fwd: tied_head layer has no 'weight'")?)?;
+            x.tied_head_apply(&weight)
+        }
         "pos_embed" => {
             let weight = gpu_arg("gpu.fwd", &get_field(layer, "weight").ok_or("gpu.fwd: pos_embed layer has no 'weight'")?)?;
             x.pos_embed(&weight)
@@ -1311,6 +1328,25 @@ fn collect_trainable(model: &Value, out: &mut Vec<Value>) -> Result<(), String> 
             out.push(field);
             Ok(())
         }
+        "rms_norm" => {
+            let field = get_field(model, "weight").ok_or("gpu.trainable: rms_norm layer has no 'weight'")?;
+            gpu_arg("gpu.trainable", &field)?;
+            out.push(field);
+            Ok(())
+        }
+        "vesper_block" => {
+            for nested in ["n1", "n2"] {
+                let child = get_field(model, nested).ok_or_else(|| format!("gpu.trainable: vesper_block has no '{nested}'"))?;
+                collect_trainable(&child, out)?;
+            }
+            for key in ["wq", "wk", "wv", "wo", "w_gate", "w_up", "w_down"] {
+                let field = get_field(model, key).ok_or_else(|| format!("gpu.trainable: vesper_block has no '{key}'"))?;
+                gpu_arg("gpu.trainable", &field)?;
+                out.push(field);
+            }
+            Ok(())
+        }
+        "tied_head" => Ok(()),
         "relu" | "tanh" | "gelu" | "softmax" | "flatten" | "flat_tokens" | "dropout" => Ok(()),
         other => Err(format!("gpu.trainable: unknown layer kind '{other}'")),
     }
@@ -1815,6 +1851,333 @@ pub(crate) fn builtin_perm(args: &[Value]) -> Result<Value, String> {
     Ok(Value::new_list(order.into_iter().map(|i| Value::Int(i as i64)).collect()))
 }
 
+#[cfg(feature = "cuda")]
+impl GpuTensor {
+    fn rms_norm_apply(&self, weight: &GpuTensor, eps: f64) -> Result<GpuTensor, String> {
+        use candle_core::D;
+        let dims = self.inner.dims();
+        let Some(&cols) = dims.last() else {
+            return Err("gpu.fwd: rms_norm input needs at least one dimension".to_owned());
+        };
+        if weight.inner.dims() != [cols] {
+            return Err(format!(
+                "gpu.fwd: rms_norm weight {:?} must have shape [{cols}]",
+                weight.inner.dims()
+            ));
+        }
+        let ms = self.inner.sqr().map_err(cerr)?.mean_keepdim(D::Minus1).map_err(cerr)?;
+        let denom = ms.affine(1.0, eps).map_err(cerr)?.sqrt().map_err(cerr)?;
+        let normed = self.inner.broadcast_div(&denom).map_err(cerr)?;
+        normed.broadcast_mul(&weight.inner).map_err(cerr).map(Self::wrap)
+    }
+
+    fn swiglu_mlp(&self, w_gate: &GpuTensor, w_up: &GpuTensor, w_down: &GpuTensor) -> Result<GpuTensor, String> {
+        let dims = self.inner.dims().to_vec();
+        if dims.len() != 3 {
+            return Err(format!("gpu.fwd: vesper swiglu expects [batch, seq, dim], got {dims:?}"));
+        }
+        let (b, t, d) = (dims[0], dims[1], dims[2]);
+        let flat = self.inner.reshape((b * t, d)).map_err(cerr)?;
+        let wgt = w_gate.inner.transpose(0, 1).map_err(cerr)?;
+        let wut = w_up.inner.transpose(0, 1).map_err(cerr)?;
+        let wdt = w_down.inner.transpose(0, 1).map_err(cerr)?;
+        let gate = flat.matmul(&wgt).map_err(cerr)?;
+        let up = flat.matmul(&wut).map_err(cerr)?;
+        let h = gate.silu().map_err(cerr)?.broadcast_mul(&up).map_err(cerr)?;
+        let out = h.matmul(&wdt).map_err(cerr)?.reshape((b, t, d)).map_err(cerr)?;
+        Ok(Self::wrap(out))
+    }
+
+    fn apply_rope(&self, cos: &GpuTensor, sin: &GpuTensor) -> Result<GpuTensor, String> {
+        use candle_core::D;
+        let dims = self.inner.dims().to_vec();
+        let Some(&d) = dims.last() else {
+            return Err("gpu.fwd: rope needs at least one dimension".to_owned());
+        };
+        let half = d / 2;
+        let x1 = self.inner.narrow(D::Minus1, 0, half).map_err(cerr)?;
+        let x2 = self.inner.narrow(D::Minus1, half, half).map_err(cerr)?;
+        let y1 = x1
+            .broadcast_mul(&cos.inner)
+            .map_err(cerr)?
+            .broadcast_sub(&x2.broadcast_mul(&sin.inner).map_err(cerr)?)
+            .map_err(cerr)?;
+        let y2 = x1
+            .broadcast_mul(&sin.inner)
+            .map_err(cerr)?
+            .broadcast_add(&x2.broadcast_mul(&cos.inner).map_err(cerr)?)
+            .map_err(cerr)?;
+        let cat = candle_core::Tensor::cat(&[&y1, &y2], D::Minus1).map_err(cerr)?;
+        Ok(Self::wrap(cat))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gqa_attention(
+        &self,
+        wq: &GpuTensor,
+        wk: &GpuTensor,
+        wv: &GpuTensor,
+        wo: &GpuTensor,
+        cos: &GpuTensor,
+        sin: &GpuTensor,
+        heads: usize,
+        kv_heads: usize,
+        causal: bool,
+    ) -> Result<GpuTensor, String> {
+        let dims = self.inner.dims().to_vec();
+        if dims.len() != 3 {
+            return Err(format!("gpu.fwd: vesper attention expects [batch, seq, dim], got {dims:?}"));
+        }
+        let (b, t, d) = (dims[0], dims[1], dims[2]);
+        if heads == 0 || kv_heads == 0 || d % heads != 0 || heads % kv_heads != 0 {
+            return Err(format!("gpu.fwd: invalid heads {heads}/{kv_heads} for dim {d}"));
+        }
+        let dh = d / heads;
+        let flat = self.inner.reshape((b * t, d)).map_err(cerr)?;
+        let project = |w: &GpuTensor, nheads: usize| -> Result<candle_core::Tensor, String> {
+            let wt = w.inner.transpose(0, 1).map_err(cerr)?;
+            let y = flat.matmul(&wt).map_err(cerr)?;
+            let y = y.reshape((b, t, nheads, dh)).map_err(cerr)?;
+            y.permute((0, 2, 1, 3)).map_err(cerr)?.contiguous().map_err(cerr)
+        };
+        let q = project(wq, heads)?;
+        let k = project(wk, kv_heads)?;
+        let v = project(wv, kv_heads)?;
+        let cos_t = Self::wrap(cos.inner.narrow(2, 0, t).map_err(cerr)?);
+        let sin_t = Self::wrap(sin.inner.narrow(2, 0, t).map_err(cerr)?);
+        let q = Self::wrap(q).apply_rope(&cos_t, &sin_t)?.inner;
+        let k = Self::wrap(k).apply_rope(&cos_t, &sin_t)?.inner;
+        let n_rep = heads / kv_heads;
+        let expand = |x: &candle_core::Tensor| -> Result<candle_core::Tensor, String> {
+            if n_rep == 1 {
+                return Ok(x.clone());
+            }
+            let x5 = x.reshape((b, kv_heads, 1, t, dh)).map_err(cerr)?;
+            x5.expand((b, kv_heads, n_rep, t, dh))
+                .map_err(cerr)?
+                .contiguous()
+                .map_err(cerr)?
+                .reshape((b, heads, t, dh))
+                .map_err(cerr)
+        };
+        let k = expand(&k)?;
+        let v = expand(&v)?;
+        let kt = k.transpose(2, 3).map_err(cerr)?.contiguous().map_err(cerr)?;
+        let mut scores = q.matmul(&kt).map_err(cerr)?;
+        scores = scores.affine(1.0 / (dh as f64).sqrt(), 0.0).map_err(cerr)?;
+        if causal {
+            let mut mask = vec![0.0f32; t * t];
+            for i in 0..t {
+                for j in i + 1..t {
+                    mask[i * t + j] = -1e9;
+                }
+            }
+            let mask = candle_core::Tensor::from_vec(mask, (t, t), self.inner.device()).map_err(cerr)?;
+            scores = scores.broadcast_add(&mask).map_err(cerr)?;
+        }
+        let weights = Self::softmax_last(&scores).map_err(cerr)?;
+        let ctx = weights.matmul(&v).map_err(cerr)?;
+        let merged = ctx
+            .permute((0, 2, 1, 3))
+            .map_err(cerr)?
+            .contiguous()
+            .map_err(cerr)?
+            .reshape((b * t, d))
+            .map_err(cerr)?;
+        let wot = wo.inner.transpose(0, 1).map_err(cerr)?;
+        let out = merged.matmul(&wot).map_err(cerr)?.reshape((b, t, d)).map_err(cerr)?;
+        Ok(Self::wrap(out))
+    }
+
+    fn tied_head_apply(&self, weight: &GpuTensor) -> Result<GpuTensor, String> {
+        let dims = self.inner.dims().to_vec();
+        if dims.len() < 2 {
+            return Err(format!("gpu.fwd: tied_head expects at least [seq, dim], got {dims:?}"));
+        }
+        let d = dims[dims.len() - 1];
+        let rows: usize = dims[..dims.len() - 1].iter().product();
+        let flat = self.inner.reshape((rows, d)).map_err(cerr)?;
+        let wt = weight.inner.transpose(0, 1).map_err(cerr)?;
+        flat.matmul(&wt).map_err(cerr).map(Self::wrap)
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+impl GpuTensor {
+    fn rms_norm_apply(&self, _weight: &GpuTensor, _eps: f64) -> Result<GpuTensor, String> {
+        Err(NO_CUDA.to_owned())
+    }
+    fn swiglu_mlp(&self, _wg: &GpuTensor, _wu: &GpuTensor, _wd: &GpuTensor) -> Result<GpuTensor, String> {
+        Err(NO_CUDA.to_owned())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn gqa_attention(
+        &self,
+        _wq: &GpuTensor,
+        _wk: &GpuTensor,
+        _wv: &GpuTensor,
+        _wo: &GpuTensor,
+        _cos: &GpuTensor,
+        _sin: &GpuTensor,
+        _heads: usize,
+        _kv_heads: usize,
+        _causal: bool,
+    ) -> Result<GpuTensor, String> {
+        Err(NO_CUDA.to_owned())
+    }
+    fn tied_head_apply(&self, _weight: &GpuTensor) -> Result<GpuTensor, String> {
+        Err(NO_CUDA.to_owned())
+    }
+}
+
+fn gpu_rms_norm_layer(d: usize) -> Result<Value, String> {
+    let weight = GpuTensor::from_f64_param(vec![d], vec![1.0; d])?;
+    Ok(map_of(vec![
+        ("kind", Value::str("rms_norm")),
+        ("d_model", Value::Int(d as i64)),
+        ("eps", Value::Float(1e-6)),
+        ("weight", Value::GpuTensor(Rc::new(weight))),
+    ]))
+}
+
+/// `gpu.rms_norm(d_model)` → trainable RMSNorm layer over the last axis.
+pub(crate) fn builtin_rms_norm(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("gpu.rms_norm() expects 1 argument, got {}", args.len()));
+    }
+    let d = int_arg("gpu.rms_norm", &args[0], "d_model")?;
+    if d <= 0 {
+        return Err(format!("gpu.rms_norm: d_model must be positive, got {d}"));
+    }
+    gpu_rms_norm_layer(d as usize)
+}
+
+/// `gpu.vesper_block(d_model, heads, kv_heads, ff, causal, max_seq)` → Vesper 风格
+/// Pre-Norm Transformer 块：RMSNorm + GQA(RoPE) 因果注意力 + 残差 + RMSNorm + SwiGLU + 残差。
+pub(crate) fn builtin_vesper_block(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 6 {
+        return Err(format!(
+            "gpu.vesper_block() expects 6 arguments (d_model, heads, kv_heads, ff, causal, max_seq), got {}",
+            args.len()
+        ));
+    }
+    let d = int_arg("gpu.vesper_block", &args[0], "d_model")?;
+    let heads = int_arg("gpu.vesper_block", &args[1], "heads")?;
+    let kv_heads = int_arg("gpu.vesper_block", &args[2], "kv_heads")?;
+    let ff = int_arg("gpu.vesper_block", &args[3], "ff")?;
+    let causal = match &args[4] {
+        Value::Bool(b) => *b,
+        other => return Err(format!("gpu.vesper_block: causal must be a bool, got {}", other.type_name())),
+    };
+    let max_seq = int_arg("gpu.vesper_block", &args[5], "max_seq")?;
+    if d <= 0 || heads <= 0 || kv_heads <= 0 || ff <= 0 || max_seq <= 0 {
+        return Err(format!(
+            "gpu.vesper_block: d_model, heads, kv_heads, ff and max_seq must be positive, got {d}, {heads}, {kv_heads}, {ff}, {max_seq}"
+        ));
+    }
+    let (d, heads, kv_heads, ff, max_seq) = (d as usize, heads as usize, kv_heads as usize, ff as usize, max_seq as usize);
+    if d % heads != 0 || heads % kv_heads != 0 {
+        return Err(format!(
+            "gpu.vesper_block: d_model {d} must be divisible by heads {heads}, and heads by kv_heads {kv_heads}"
+        ));
+    }
+    let head_dim = d / heads;
+    if head_dim % 2 != 0 {
+        return Err(format!("gpu.vesper_block: head_dim {head_dim} must be even for RoPE"));
+    }
+    let kv_dim = kv_heads * head_dim;
+    let limit_a = 1.0 / (d as f64).sqrt();
+    let wq = GpuTensor::from_f64_param(vec![d, d], random_weights(d * d, limit_a))?;
+    let wk = GpuTensor::from_f64_param(vec![kv_dim, d], random_weights(kv_dim * d, limit_a))?;
+    let wv = GpuTensor::from_f64_param(vec![kv_dim, d], random_weights(kv_dim * d, limit_a))?;
+    let wo = GpuTensor::from_f64_param(vec![d, d], random_weights(d * d, limit_a))?;
+    let limit_f = (6.0 / (d + ff) as f64).sqrt();
+    let w_gate = GpuTensor::from_f64_param(vec![ff, d], random_weights(ff * d, limit_f))?;
+    let w_up = GpuTensor::from_f64_param(vec![ff, d], random_weights(ff * d, limit_f))?;
+    let w_down = GpuTensor::from_f64_param(vec![d, ff], random_weights(d * ff, limit_f))?;
+    let half = head_dim / 2;
+    let mut cos_v = vec![0.0f64; max_seq * half];
+    let mut sin_v = vec![0.0f64; max_seq * half];
+    for pos in 0..max_seq {
+        for k in 0..half {
+            let freq = 1.0 / 10000f64.powf((2 * k) as f64 / head_dim as f64);
+            let angle = pos as f64 * freq;
+            cos_v[pos * half + k] = angle.cos();
+            sin_v[pos * half + k] = angle.sin();
+        }
+    }
+    let cos = GpuTensor::from_f64(vec![1, 1, max_seq, half], cos_v)?;
+    let sin = GpuTensor::from_f64(vec![1, 1, max_seq, half], sin_v)?;
+    let n1 = gpu_rms_norm_layer(d)?;
+    let n2 = gpu_rms_norm_layer(d)?;
+    Ok(map_of(vec![
+        ("kind", Value::str("vesper_block")),
+        ("d_model", Value::Int(d as i64)),
+        ("heads", Value::Int(heads as i64)),
+        ("kv_heads", Value::Int(kv_heads as i64)),
+        ("ff", Value::Int(ff as i64)),
+        ("causal", Value::Bool(causal)),
+        ("n1", n1),
+        ("n2", n2),
+        ("wq", Value::GpuTensor(Rc::new(wq))),
+        ("wk", Value::GpuTensor(Rc::new(wk))),
+        ("wv", Value::GpuTensor(Rc::new(wv))),
+        ("wo", Value::GpuTensor(Rc::new(wo))),
+        ("w_gate", Value::GpuTensor(Rc::new(w_gate))),
+        ("w_up", Value::GpuTensor(Rc::new(w_up))),
+        ("w_down", Value::GpuTensor(Rc::new(w_down))),
+        ("cos", Value::GpuTensor(Rc::new(cos))),
+        ("sin", Value::GpuTensor(Rc::new(sin))),
+    ]))
+}
+
+/// `gpu.tied_head(embed_layer)` → output projection sharing the embedding weight.
+pub(crate) fn builtin_tied_head(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("gpu.tied_head() expects 1 argument (embed layer), got {}", args.len()));
+    }
+    let weight = get_field(&args[0], "weight").ok_or("gpu.tied_head: embedding layer has no 'weight'")?;
+    gpu_arg("gpu.tied_head", &weight)?;
+    Ok(map_of(vec![
+        ("kind", Value::str("tied_head")),
+        ("weight", weight),
+    ]))
+}
+
+fn apply_gpu_vesper_block(layer: &Value, x: &GpuTensor) -> Result<GpuTensor, String> {
+    let d_model = int_arg("gpu.fwd", &get_field(layer, "d_model").ok_or("gpu.fwd: vesper_block has no 'd_model'")?, "d_model")? as usize;
+    let heads = int_arg("gpu.fwd", &get_field(layer, "heads").ok_or("gpu.fwd: vesper_block has no 'heads'")?, "heads")? as usize;
+    let kv_heads = int_arg("gpu.fwd", &get_field(layer, "kv_heads").ok_or("gpu.fwd: vesper_block has no 'kv_heads'")?, "kv_heads")? as usize;
+    let causal = match get_field(layer, "causal") {
+        Some(Value::Bool(b)) => b,
+        Some(other) => return Err(format!("gpu.fwd: 'causal' must be a bool, got {}", other.type_name())),
+        None => true,
+    };
+    if x.shape().last().copied() != Some(d_model) {
+        return Err(format!(
+            "gpu.fwd: vesper_block expects input [batch, seq, {d_model}], got {:?}",
+            x.shape()
+        ));
+    }
+    let n1 = get_field(layer, "n1").ok_or("gpu.fwd: vesper_block has no 'n1'")?;
+    let n2 = get_field(layer, "n2").ok_or("gpu.fwd: vesper_block has no 'n2'")?;
+    let wq = gpu_arg("gpu.fwd", &get_field(layer, "wq").ok_or("gpu.fwd: vesper_block has no 'wq'")?)?;
+    let wk = gpu_arg("gpu.fwd", &get_field(layer, "wk").ok_or("gpu.fwd: vesper_block has no 'wk'")?)?;
+    let wv = gpu_arg("gpu.fwd", &get_field(layer, "wv").ok_or("gpu.fwd: vesper_block has no 'wv'")?)?;
+    let wo = gpu_arg("gpu.fwd", &get_field(layer, "wo").ok_or("gpu.fwd: vesper_block has no 'wo'")?)?;
+    let cos = gpu_arg("gpu.fwd", &get_field(layer, "cos").ok_or("gpu.fwd: vesper_block has no 'cos'")?)?;
+    let sin = gpu_arg("gpu.fwd", &get_field(layer, "sin").ok_or("gpu.fwd: vesper_block has no 'sin'")?)?;
+    let w_gate = gpu_arg("gpu.fwd", &get_field(layer, "w_gate").ok_or("gpu.fwd: vesper_block has no 'w_gate'")?)?;
+    let w_up = gpu_arg("gpu.fwd", &get_field(layer, "w_up").ok_or("gpu.fwd: vesper_block has no 'w_up'")?)?;
+    let w_down = gpu_arg("gpu.fwd", &get_field(layer, "w_down").ok_or("gpu.fwd: vesper_block has no 'w_down'")?)?;
+    let h = apply_gpu_layer(&n1, x)?;
+    let a = h.gqa_attention(&wq, &wk, &wv, &wo, &cos, &sin, heads, kv_heads, causal)?;
+    let y = x.add_tensors(&a)?;
+    let h2 = apply_gpu_layer(&n2, &y)?;
+    let m = h2.swiglu_mlp(&w_gate, &w_up, &w_down)?;
+    y.add_tensors(&m)
+}
+
 /// `std/gpu` module source. Method syntax `gpu.mm(a, b)` is sugar for `mm(gpu, a, b)`.
 /// Function names are chosen not to collide with `std/nn` so both can be imported.
 pub const STD_GPU: &str = r#"
@@ -1857,6 +2220,9 @@ fn __std_gpu_pos_embed(_gpu: any, max_len: int, dim: int) -> any => __gpu_pos_em
 fn __std_gpu_generate(_gpu: any, model: any, prompt_ids: GpuTensor, max_new: int, temperature: float, top_k: int) -> [int] => __gpu_generate(model, prompt_ids, max_new, temperature, top_k);
 fn __std_gpu_set_lr(_gpu: any, opt: any, lr: float) -> nil => __gpu_set_lr(opt, lr);
 fn __std_gpu_set_clip(_gpu: any, opt: any, max_norm: float) -> nil => __gpu_set_clip(opt, max_norm);
+fn __std_gpu_rms_norm(_gpu: any, d_model: int) -> any => __gpu_rms_norm(d_model);
+fn __std_gpu_vesper_block(_gpu: any, d_model: int, heads: int, kv_heads: int, ff: int, causal: bool, max_seq: int) -> any => __gpu_vesper_block(d_model, heads, kv_heads, ff, causal, max_seq);
+fn __std_gpu_tied_head(_gpu: any, embed: any) -> any => __gpu_tied_head(embed);
 let gpu = {};
 "#;
 

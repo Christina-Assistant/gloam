@@ -262,6 +262,170 @@ pub(crate) fn builtin_ones(args: &[Value]) -> Result<Value, String> {
     Ok(Value::Tensor(tensor::ones(shape)))
 }
 
+fn int_list(caller: &str, value: &Value) -> Result<Vec<i64>, String> {
+    let Value::List(items) = value else {
+        return Err(format!("{caller}: expected a list of ints, got {}", value.type_name()));
+    };
+    let mut out = Vec::new();
+    for item in items.borrow().iter() {
+        let Value::Int(n) = item else {
+            return Err(format!("{caller}: expected ints, got {}", item.type_name()));
+        };
+        out.push(*n);
+    }
+    Ok(out)
+}
+
+/// `nn.rms_norm(x, weight[, eps])` → fused RMSNorm over the last axis.
+pub(crate) fn builtin_rms_norm(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 && args.len() != 3 {
+        return Err(format!(
+            "nn.rms_norm() expects 2 or 3 arguments (x, weight[, eps]), got {}",
+            args.len()
+        ));
+    }
+    let x = tensor_arg("nn.rms_norm", &args[0])?;
+    let w = tensor_arg("nn.rms_norm", &args[1])?;
+    let eps = if args.len() == 3 {
+        float_arg("nn.rms_norm", &args[2], "eps")?
+    } else {
+        1e-6
+    };
+    Ok(Value::Tensor(tensor::rms_norm(&x, &w, eps)?))
+}
+
+/// `nn.rope(x, cos, sin)` → fused RoPE on the last axis.
+pub(crate) fn builtin_rope(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 3 {
+        return Err(format!("nn.rope() expects 3 arguments (x, cos, sin), got {}", args.len()));
+    }
+    let x = tensor_arg("nn.rope", &args[0])?;
+    let cos_t = tensor_arg("nn.rope", &args[1])?;
+    let sin_t = tensor_arg("nn.rope", &args[2])?;
+    Ok(Value::Tensor(tensor::apply_rope(&x, &cos_t, &sin_t)?))
+}
+
+/// `nn.swiglu(x, w_gate, w_up, w_down)` → fused SwiGLU MLP.
+pub(crate) fn builtin_swiglu(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 4 {
+        return Err(format!("nn.swiglu() expects 4 arguments (x, w_gate, w_up, w_down), got {}", args.len()));
+    }
+    let x = tensor_arg("nn.swiglu", &args[0])?;
+    let wg = tensor_arg("nn.swiglu", &args[1])?;
+    let wu = tensor_arg("nn.swiglu", &args[2])?;
+    let wd = tensor_arg("nn.swiglu", &args[3])?;
+    Ok(Value::Tensor(tensor::swiglu(&x, &wg, &wu, &wd)?))
+}
+
+/// `nn.reshape(t, shape)` → tensor with the same flat data and a new shape.
+pub(crate) fn builtin_reshape(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.reshape() expects 2 arguments, got {}", args.len()));
+    }
+    let t = tensor_arg("nn.reshape", &args[0])?;
+    let shape = shape_arg("nn.reshape", &args[1])?;
+    Ok(Value::Tensor(tensor::reshape(&t, shape)?))
+}
+
+/// `nn.permute(t, order)` → reordered axes, `out.shape[i] == t.shape[order[i]]`.
+pub(crate) fn builtin_permute(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.permute() expects 2 arguments, got {}", args.len()));
+    }
+    let t = tensor_arg("nn.permute", &args[0])?;
+    let raw = int_list("nn.permute", &args[1])?;
+    let rank = t.rank() as i64;
+    let mut order = Vec::with_capacity(raw.len());
+    for axis in raw {
+        let a = if axis < 0 { axis + rank } else { axis };
+        if a < 0 || a >= rank {
+            return Err(format!("nn.permute: axis {axis} is out of range for rank {rank}"));
+        }
+        order.push(a as usize);
+    }
+    Ok(Value::Tensor(tensor::permute(&t, &order)?))
+}
+
+/// `nn.matmul_t(a, b)` → `a @ bᵀ` (bias-free linear layer when `b` is `[out, in]`).
+pub(crate) fn builtin_matmul_t(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.matmul_t() expects 2 arguments, got {}", args.len()));
+    }
+    let a = tensor_arg("nn.matmul_t", &args[0])?;
+    let b = tensor_arg("nn.matmul_t", &args[1])?;
+    Ok(Value::Tensor(tensor::matmul_t(&a, &b)?))
+}
+
+/// `nn.batched_matmul(a, b)` → batched matrix multiply over the last two axes.
+pub(crate) fn builtin_batched_matmul(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.batched_matmul() expects 2 arguments, got {}", args.len()));
+    }
+    let a = tensor_arg("nn.batched_matmul", &args[0])?;
+    let b = tensor_arg("nn.batched_matmul", &args[1])?;
+    Ok(Value::Tensor(tensor::batched_matmul(&a, &b)?))
+}
+
+/// `nn.slice(t, axis, start, end)` → slice along one axis (negative indices count from the end).
+pub(crate) fn builtin_slice(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 4 {
+        return Err(format!("nn.slice() expects 4 arguments (t, axis, start, end), got {}", args.len()));
+    }
+    let t = tensor_arg("nn.slice", &args[0])?;
+    let axis = int_arg("nn.slice", &args[1], "axis")?;
+    let start = int_arg("nn.slice", &args[2], "start")?;
+    let end = int_arg("nn.slice", &args[3], "end")?;
+    Ok(Value::Tensor(tensor::slice_axis(&t, axis, start, end)?))
+}
+
+/// `nn.concat([t, ...], axis)` → concatenate tensors along one axis.
+pub(crate) fn builtin_concat(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.concat() expects 2 arguments (tensors, axis), got {}", args.len()));
+    }
+    let parts = tensor_list("nn.concat", &args[0])?;
+    let axis = int_arg("nn.concat", &args[1], "axis")?;
+    Ok(Value::Tensor(tensor::concat(&parts, axis)?))
+}
+
+/// `nn.mean(t, axis)` → mean over one axis, keeping the axis as size 1 (broadcastable).
+pub(crate) fn builtin_mean(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("nn.mean() expects 2 arguments (t, axis), got {}", args.len()));
+    }
+    let t = tensor_arg("nn.mean", &args[0])?;
+    let axis = int_arg("nn.mean", &args[1], "axis")?;
+    Ok(Value::Tensor(tensor::mean_axis(&t, axis)?))
+}
+
+/// `nn.sigmoid(t)` → elementwise logistic sigmoid.
+pub(crate) fn builtin_sigmoid(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.sigmoid() expects 1 argument, got {}", args.len()));
+    }
+    let t = tensor_arg("nn.sigmoid", &args[0])?;
+    Ok(Value::Tensor(tensor::sigmoid(&t)?))
+}
+
+/// `nn.sqrt(t)` → elementwise square root.
+pub(crate) fn builtin_sqrt(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.sqrt() expects 1 argument, got {}", args.len()));
+    }
+    let t = tensor_arg("nn.sqrt", &args[0])?;
+    Ok(Value::Tensor(tensor::sqrt(&t)?))
+}
+
+/// `nn.ones_param(shape)` → trainable parameter initialized to ones (e.g. RMSNorm weight).
+pub(crate) fn builtin_ones_param(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!("nn.ones_param() expects 1 argument, got {}", args.len()));
+    }
+    let shape = shape_arg("nn.ones_param", &args[0])?;
+    let n = tensor::shape_size(&shape);
+    Ok(Value::Tensor(tensor::param(shape, vec![1.0; n])?))
+}
+
 pub(crate) fn builtin_shape(args: &[Value]) -> Result<Value, String> {
     if args.len() != 1 {
         return Err(format!("nn.shape() expects 1 argument, got {}", args.len()));
@@ -1141,9 +1305,7 @@ pub(crate) fn builtin_step(args: &[Value]) -> Result<Value, String> {
                         tensor::fmt_shape(&p.shape)
                     ));
                 }
-                let pv = p.values();
-                let gv = g.values();
-                p.set_values(pv.iter().zip(&gv).map(|(p, g)| p - lr * g).collect());
+                tensor::sgd_in_place(p, g, lr).map_err(|msg| format!("nn.step: {msg}"))?;
             }
         }
         "adamw" => {
@@ -1166,8 +1328,6 @@ pub(crate) fn builtin_step(args: &[Value]) -> Result<Value, String> {
                 return Err("nn.step: optimizer moment buffers do not match its parameters".to_owned());
             }
             let (beta1, beta2, eps) = (0.9_f64, 0.999_f64, 1e-8_f64);
-            let bias1 = 1.0 - beta1.powi(step as i32);
-            let bias2 = 1.0 - beta2.powi(step as i32);
             for (i, (p, g)) in params.iter().zip(&grads).enumerate() {
                 if p.shape != g.shape {
                     return Err(format!(
@@ -1178,28 +1338,9 @@ pub(crate) fn builtin_step(args: &[Value]) -> Result<Value, String> {
                 }
                 let m = tensor_arg("nn.step", &m_list.borrow()[i])?;
                 let v = tensor_arg("nn.step", &v_list.borrow()[i])?;
-                let pv = p.values();
-                let gv = g.values();
-                let mv = m.values();
-                let vv = v.values();
-                let mut new_p = Vec::with_capacity(pv.len());
-                let mut new_m = Vec::with_capacity(pv.len());
-                let mut new_v = Vec::with_capacity(pv.len());
-                for j in 0..pv.len() {
-                    let g = gv[j];
-                    let mj = beta1 * mv[j] + (1.0 - beta1) * g;
-                    let vj = beta2 * vv[j] + (1.0 - beta2) * g * g;
-                    let m_hat = mj / bias1;
-                    let v_hat = vj / bias2;
-                    // AdamW: decoupled weight decay, then the adaptive step.
-                    let decayed = pv[j] * (1.0 - lr * weight_decay);
-                    new_p.push(decayed - lr * m_hat / (v_hat.sqrt() + eps));
-                    new_m.push(mj);
-                    new_v.push(vj);
-                }
-                p.set_values(new_p);
-                m.set_values(new_m);
-                v.set_values(new_v);
+                // AdamW: decoupled weight decay, then the adaptive step; updates in place.
+                tensor::adamw_in_place(p, g, &m, &v, lr, weight_decay, beta1, beta2, step, eps)
+                    .map_err(|msg| format!("nn.step: {msg}"))?;
             }
             if let Value::Map(map) = opt {
                 map.borrow_mut().insert(Key::Str("t".into()), Value::Int(step));
@@ -2338,6 +2479,19 @@ fn __std_nn_load_safetensors(_nn: any, name: str) -> any => __nn_load_safetensor
 fn __std_nn_pos_embed(_nn: any, max_len: int, dim: int) -> any => __nn_pos_embed(max_len, dim);
 fn __std_nn_generate(_nn: any, model: any, prompt: Tensor, max_new: int, temperature: float, top_k: int) -> [int] => __nn_generate(model, prompt, max_new, temperature, top_k);
 fn __std_nn_bpe(_nn: any, texts: [str], vocab_size: int) -> any => __nn_bpe(texts, vocab_size);
+fn __std_nn_reshape(_nn: any, t: Tensor, shape: [int]) -> Tensor => __nn_reshape(t, shape);
+fn __std_nn_permute(_nn: any, t: Tensor, order: [int]) -> Tensor => __nn_permute(t, order);
+fn __std_nn_matmul_t(_nn: any, a: Tensor, b: Tensor) -> Tensor => __nn_matmul_t(a, b);
+fn __std_nn_batched_matmul(_nn: any, a: Tensor, b: Tensor) -> Tensor => __nn_batched_matmul(a, b);
+fn __std_nn_slice(_nn: any, t: Tensor, axis: int, start: int, end: int) -> Tensor => __nn_slice(t, axis, start, end);
+fn __std_nn_concat(_nn: any, parts: [Tensor], axis: int) -> Tensor => __nn_concat(parts, axis);
+fn __std_nn_mean(_nn: any, t: Tensor, axis: int) -> Tensor => __nn_mean(t, axis);
+fn __std_nn_sigmoid(_nn: any, t: Tensor) -> Tensor => __nn_sigmoid(t);
+fn __std_nn_sqrt(_nn: any, t: Tensor) -> Tensor => __nn_sqrt(t);
+fn __std_nn_ones_param(_nn: any, shape: [int]) -> Tensor => __nn_ones_param(shape);
+fn __std_nn_rms_norm(_nn: any, x: Tensor, weight: Tensor, eps: float) -> Tensor => __nn_rms_norm(x, weight, eps);
+fn __std_nn_rope(_nn: any, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor => __nn_rope(x, cos, sin);
+fn __std_nn_swiglu(_nn: any, x: Tensor, w_gate: Tensor, w_up: Tensor, w_down: Tensor) -> Tensor => __nn_swiglu(x, w_gate, w_up, w_down);
 let nn = {};
 "#;
 

@@ -1,0 +1,472 @@
+// Vesper 风格 decoder-only Transformer（Gloam 版）——可复用的库：
+// 架构（Pre-Norm + RMSNorm + GQA + RoPE + SwiGLU + 权重共享）、字符分词器、
+// 训练（AdamW）、JSON 权重存取与自回归生成 / 问答。
+//
+// 对应 F:/AI/Vesper/forge/micro_forge.py 的 GPTModel；与 micro_forge 的差异：
+// 注意力用显式 T×T 因果矩阵（数学等价于 FlashAttention-2 分块），生成时重算前缀（无 KV-Cache），
+// 未移植 MoE、LoRA/QAT、INT8 量化、Ring-Attention、Muon/SAM/K-FAC/L-BFGS。
+//
+// 可直接在别的脚本里 import "vesper_gpt_lib.glm" 使用：
+//   let bundle = vg_load_bundle(".gloam/models/vesper_gpt_qa.json");
+//   print(vg_answer(bundle, "what is vesper?", 48));
+
+import "std/nn";
+
+// ---------------- 配置 ----------------
+// vg_cfg(vocab, dim, layers, heads, kv_heads, ffn, max_seq)
+fn vg_cfg(vocab: int, dim: int, layers: int, heads: int, kv_heads: int, ffn: int, max_seq: int) -> any {
+    return {
+        "vocab": vocab,
+        "dim": dim,
+        "layers": layers,
+        "heads": heads,
+        "kv_heads": kv_heads,
+        "ffn": ffn,
+        "max_seq": max_seq,
+        "head_dim": dim / heads,
+    };
+}
+
+// 无 bias 的线性层权重（Vesper 的 Linear 无 bias；这里取 nn.linear 的 w，Glorot 均匀初始化）
+fn vg_linear_w(inputs: int, outputs: int) -> Tensor => nn.linear(inputs, outputs)["w"];
+
+// ---------------- 层 ----------------
+// Alias-free RMSNorm：x / sqrt(mean(x^2) + eps) * gamma
+fn vg_rms_norm(x: Tensor, weight: Tensor) -> Tensor {
+    // 融合算子：前向 + 解析 VJP（等价于 mean/sqrt/div/mul 的组合，但只有一个图节点）
+    return nn.rms_norm(x, weight, 1e-6);
+}
+
+// RoPE 的 cos/sin 表：[1, 1, max_len, head_dim/2]，theta = 10000
+fn vg_make_rope(max_len: int, head_dim: int) -> [Tensor] {
+    let half = head_dim / 2;
+    let cos_rows = [];
+    let sin_rows = [];
+    for pos in 0..max_len {
+        let cr = [];
+        let sr = [];
+        for k in 0..half {
+            let freq = 1.0 / pow(10000.0, to_float(2 * k) / to_float(head_dim));
+            let angle = to_float(pos) * freq;
+            cr.push(cos(angle));
+            sr.push(sin(angle));
+        }
+        cos_rows.push(cr);
+        sin_rows.push(sr);
+    }
+    return [nn.tensor([[cos_rows]]), nn.tensor([[sin_rows]])];
+}
+
+// 半维旋转（同 micro_forge.apply_rope）：[x1*cos - x2*sin, x1*sin + x2*cos]
+fn vg_apply_rope(x: Tensor, cos_t: Tensor, sin_t: Tensor) -> Tensor {
+    // 融合算子：半维旋转前向 + 逆旋转反向（cos/sin 为常量，支持广播）
+    return nn.rope(x, cos_t, sin_t);
+}
+
+// GQA：把 [B, kv_heads, T, Dh] 的 K/V 每个头重复 n_rep 次成 [B, heads, T, Dh]
+fn vg_repeat_kv(x: Tensor, n_rep: int) -> Tensor {
+    if n_rep == 1 {
+        return x;
+    }
+    let d = nn.shape(x);
+    let one = nn.reshape(x, [d[0], d[1], 1, d[2], d[3]]);
+    let parts = [];
+    for i in 0..n_rep {
+        parts.push(one);
+    }
+    let stacked = nn.concat(parts, 2);
+    return nn.reshape(stacked, [d[0], d[1] * n_rep, d[2], d[3]]);
+}
+
+fn vg_causal_mask(t: int) -> Tensor {
+    let rows = [];
+    for i in 0..t {
+        let row = [];
+        for j in 0..t {
+            if j > i {
+                row.push(-1e9);
+            } else {
+                row.push(0.0);
+            }
+        }
+        rows.push(row);
+    }
+    return nn.tensor([rows]);
+}
+
+// CausalSelfAttention：wq/wk/wv/wo 无 bias，RoPE 施加在 q/k，
+// softmax((q·kᵀ)/sqrt(Dh) + mask)·v，再合并多头输出
+fn vg_attention(attn, x: Tensor, cos_t: Tensor, sin_t: Tensor, mask: Tensor) -> Tensor {
+    let dims = nn.shape(x);
+    let B = dims[0];
+    let T = dims[1];
+    let D = dims[2];
+    let heads = attn["heads"];
+    let kv_heads = attn["kv_heads"];
+    let hd = attn["head_dim"];
+    let x2 = nn.reshape(x, [B * T, D]);
+    let q = nn.reshape(nn.matmul_t(x2, attn["wq"]), [B, T, heads, hd]);
+    let q = nn.permute(q, [0, 2, 1, 3]);
+    let k = nn.reshape(nn.matmul_t(x2, attn["wk"]), [B, T, kv_heads, hd]);
+    let k = nn.permute(k, [0, 2, 1, 3]);
+    let v = nn.reshape(nn.matmul_t(x2, attn["wv"]), [B, T, kv_heads, hd]);
+    let v = nn.permute(v, [0, 2, 1, 3]);
+    let q = vg_apply_rope(q, cos_t, sin_t);
+    let k = vg_apply_rope(k, cos_t, sin_t);
+    let n_rep = heads / kv_heads;
+    let k = vg_repeat_kv(k, n_rep);
+    let v = vg_repeat_kv(v, n_rep);
+    let kt = nn.permute(k, [0, 1, 3, 2]);
+    let scale = 1.0 / sqrt(to_float(hd));
+    let scores = nn.batched_matmul(q, kt) * scale + mask;
+    let weights = nn.softmax(scores);
+    let ctx = nn.batched_matmul(weights, v);
+    let merged = nn.reshape(nn.permute(ctx, [0, 2, 1, 3]), [B * T, D]);
+    return nn.reshape(nn.matmul_t(merged, attn["wo"]), [B, T, D]);
+}
+
+// SwiGLU：W_down(SiLU(W_gate(x)) * W_up(x))，三个投影都无 bias
+fn vg_swiglu(mlp, x: Tensor) -> Tensor {
+    // 融合算子：W_down(SiLU(W_gate(x)) * W_up(x))，一个图节点，前向/反向全走 GEMM
+    return nn.swiglu(x, mlp["w_gate"], mlp["w_up"], mlp["w_down"]);
+}
+
+// ---------------- 模型 ----------------
+fn vg_build_model(cfg) -> any {
+    let vocab = cfg["vocab"];
+    let dim = cfg["dim"];
+    let layers = cfg["layers"];
+    let heads = cfg["heads"];
+    let kv_heads = cfg["kv_heads"];
+    let ffn = cfg["ffn"];
+    let head_dim = cfg["head_dim"];
+    let tok_emb = nn.embedding(vocab, dim)["weight"];
+    let blocks = [];
+    for l in 0..layers {
+        let kv_dim = kv_heads * head_dim;
+        let attn = {
+            "wq": vg_linear_w(dim, dim),
+            "wk": vg_linear_w(dim, kv_dim),
+            "wv": vg_linear_w(dim, kv_dim),
+            "wo": vg_linear_w(dim, dim),
+            "heads": heads,
+            "kv_heads": kv_heads,
+            "head_dim": head_dim,
+        };
+        let mlp = {
+            "w_gate": vg_linear_w(dim, ffn),
+            "w_up": vg_linear_w(dim, ffn),
+            "w_down": vg_linear_w(ffn, dim),
+        };
+        blocks.push({
+            "n1": nn.ones_param([dim]),
+            "n2": nn.ones_param([dim]),
+            "attn": attn,
+            "mlp": mlp,
+        });
+    }
+    let rope = vg_make_rope(cfg["max_seq"], head_dim);
+    let final_norm = nn.ones_param([dim]);
+    let params = [tok_emb, final_norm];
+    for block in blocks {
+        let attn = block["attn"];
+        let mlp = block["mlp"];
+        params.push(block["n1"]);
+        params.push(block["n2"]);
+        params.push(attn["wq"]);
+        params.push(attn["wk"]);
+        params.push(attn["wv"]);
+        params.push(attn["wo"]);
+        params.push(mlp["w_gate"]);
+        params.push(mlp["w_up"]);
+        params.push(mlp["w_down"]);
+    }
+    return {
+        "tok_emb": tok_emb,
+        "blocks": blocks,
+        "final_norm": final_norm,
+        "cos": rope[0],
+        "sin": rope[1],
+        "params": params,
+    };
+}
+
+// 前向输出 logits：[B*T, vocab]（与 tok_emb 权重共享输出投影）
+fn vg_forward_logits(model, ids: Tensor) -> Tensor {
+    let dims = nn.shape(ids);
+    let B = dims[0];
+    let T = dims[1];
+    let h = nn.forward({"kind": "embedding", "weight": model["tok_emb"]}, ids);
+    let hdims = nn.shape(h);
+    let D = hdims[2];
+    let cos_t = nn.slice(model["cos"], 2, 0, T);
+    let sin_t = nn.slice(model["sin"], 2, 0, T);
+    let mask = vg_causal_mask(T);
+    for block in model["blocks"] {
+        let normed = vg_rms_norm(h, block["n1"]);
+        h = h + vg_attention(block["attn"], normed, cos_t, sin_t, mask);
+        let normed2 = vg_rms_norm(h, block["n2"]);
+        h = h + vg_swiglu(block["mlp"], normed2);
+    }
+    let h = vg_rms_norm(h, model["final_norm"]);
+    let flat = nn.reshape(h, [B * T, D]);
+    return nn.matmul_t(flat, model["tok_emb"]);
+}
+
+// 训练用前向：交叉熵损失（标量 Tensor，可反向传播）
+fn vg_forward(model, ids: Tensor, targets: Tensor) -> Tensor {
+    let logits = vg_forward_logits(model, ids);
+    return nn.cross_entropy(logits, targets);
+}
+
+// ---------------- 字符分词器 ----------------
+fn vg_build_tokenizer(texts: [str]) -> any {
+    let seen = {};
+    for t in texts {
+        for ch in chars(t) {
+            seen[ch] = 1;
+        }
+    }
+    let itos = keys(seen);
+    let stoi = {};
+    for i in 0..len(itos) {
+        stoi[itos[i]] = i;
+    }
+    return {"itos": itos, "stoi": stoi};
+}
+
+fn vg_encode(tok, text: str) -> [int] {
+    let out = [];
+    let stoi = tok["stoi"];
+    for ch in chars(text) {
+        if stoi.contains(ch) {
+            out.push(stoi[ch]);
+        }
+    }
+    return out;
+}
+
+fn vg_decode(tok, ids: [int]) -> str {
+    let parts = [];
+    let itos = tok["itos"];
+    for id in ids {
+        parts.push(itos[id]);
+    }
+    return join(parts, "");
+}
+
+// 只保留词表中的字符（让任意问题都能安全编码）
+fn vg_sanitize(tok, text: str) -> str {
+    let stoi = tok["stoi"];
+    let parts = [];
+    for ch in lower(text) {
+        if stoi.contains(ch) {
+            parts.push(ch);
+        }
+    }
+    return join(parts, "");
+}
+
+// ---------------- 训练 ----------------
+// 全量小批量训练：一个 epoch 把所有样本的交叉熵损失求平均，一次反向 + 一次 AdamW 更新。
+// 每 25 个 epoch 及首尾打印平均 loss；学习率用 cosine-warmup（前 5 个 epoch 升温，之后退火）。
+fn vg_train_lm(cfg, tok, texts: [str], epochs: int, lr: float) -> any {
+    nn.seed(1234);
+    let model = vg_build_model(cfg);
+    let params = model["params"];
+    let opt = nn.adamw(params, lr, 0.01);
+    let inputs = [];
+    let targets = [];
+    for t in texts {
+        let ids = vg_encode(tok, t);
+        let L = len(ids);
+        let inp = [];
+        let tgt = [];
+        for i in 0..L - 1 {
+            inp.push(ids[i]);
+            tgt.push(ids[i + 1]);
+        }
+        inputs.push(nn.tensor([inp]));
+        targets.push(nn.tensor(tgt));
+    }
+    let n = len(inputs);
+    let inv = 1.0 / to_float(n);
+    let first = 0.0;
+    let last = 0.0;
+    for epoch in 0..epochs {
+        let frac = to_float(epoch) / to_float(epochs);
+        if epoch < 5 {
+            opt["lr"] = lr * to_float(epoch + 1) / 5.0;
+        } else {
+            let warm = 5.0 / to_float(epochs);
+            let progress = (frac - warm) / (1.0 - warm);
+            opt["lr"] = lr * 0.05 + 0.5 * lr * 0.95 * (1.0 + cos(3.141592653589793 * progress));
+        }
+        let total = nn.tensor(0.0);
+        for idx in 0..n {
+            let loss = vg_forward(model, inputs[idx], targets[idx]);
+            total = total + loss * inv;
+        }
+        nn.step(opt, nn.grad(total, params));
+        let avg = nn.item(total);
+        if epoch == 0 {
+            first = avg;
+        }
+        last = avg;
+        if epoch == 0 || epoch == epochs - 1 || (epoch + 1) % 25 == 0 {
+            let current_lr = opt["lr"];
+            print(f"epoch {epoch + 1}/{epochs}  loss {avg:.4f}  lr {current_lr:.4f}");
+        }
+    }
+    print(f"train done: avg loss {first:.4f} -> {last:.4f}");
+    return model;
+}
+
+// ---------------- 存取（JSON：配置 + 词表 + 权重嵌套列表） ----------------
+fn vg_save_bundle(path: str, model, cfg, tok) {
+    let blocks = [];
+    for block in model["blocks"] {
+        let a = block["attn"];
+        let m = block["mlp"];
+        blocks.push({
+            "n1": nn.tolist(block["n1"]),
+            "n2": nn.tolist(block["n2"]),
+            "wq": nn.tolist(a["wq"]),
+            "wk": nn.tolist(a["wk"]),
+            "wv": nn.tolist(a["wv"]),
+            "wo": nn.tolist(a["wo"]),
+            "w_gate": nn.tolist(m["w_gate"]),
+            "w_up": nn.tolist(m["w_up"]),
+            "w_down": nn.tolist(m["w_down"]),
+        });
+    }
+    let payload = {
+        "format": "vesper-gpt-glm/1",
+        "cfg": cfg,
+        "itos": tok["itos"],
+        "tok_emb": nn.tolist(model["tok_emb"]),
+        "final_norm": nn.tolist(model["final_norm"]),
+        "blocks": blocks,
+    };
+    write_file(path, to_json(payload));
+}
+
+fn vg_load_bundle(path: str) -> any {
+    let data = from_json(read_text(path));
+    let cfg = data["cfg"];
+    let itos = data["itos"];
+    let stoi = {};
+    for i in 0..len(itos) {
+        stoi[itos[i]] = i;
+    }
+    let tok = {"itos": itos, "stoi": stoi};
+    let blocks = [];
+    for b in data["blocks"] {
+        let attn = {
+            "wq": nn.tensor(b["wq"]),
+            "wk": nn.tensor(b["wk"]),
+            "wv": nn.tensor(b["wv"]),
+            "wo": nn.tensor(b["wo"]),
+            "heads": cfg["heads"],
+            "kv_heads": cfg["kv_heads"],
+            "head_dim": cfg["head_dim"],
+        };
+        let mlp = {
+            "w_gate": nn.tensor(b["w_gate"]),
+            "w_up": nn.tensor(b["w_up"]),
+            "w_down": nn.tensor(b["w_down"]),
+        };
+        blocks.push({
+            "n1": nn.tensor(b["n1"]),
+            "n2": nn.tensor(b["n2"]),
+            "attn": attn,
+            "mlp": mlp,
+        });
+    }
+    let rope = vg_make_rope(cfg["max_seq"], cfg["head_dim"]);
+    let model = {
+        "tok_emb": nn.tensor(data["tok_emb"]),
+        "blocks": blocks,
+        "final_norm": nn.tensor(data["final_norm"]),
+        "cos": rope[0],
+        "sin": rope[1],
+        "params": [],
+    };
+    return {"model": model, "cfg": cfg, "tok": tok};
+}
+
+// ---------------- 生成 / 问答 ----------------
+fn vg_argmax(row) -> int {
+    let best = 0;
+    let best_v = row[0];
+    for i in 1..len(row) {
+        let v = row[i];
+        if v > best_v {
+            best_v = v;
+            best = i;
+        }
+    }
+    return best;
+}
+
+// 贪心解码：从 prompt 开始逐字生成，直到换行或 max_new 个字符（无 KV-Cache，每步重算前缀）
+fn vg_generate(model, cfg, tok, prompt: str, max_new: int) -> str {
+    let ids = vg_encode(tok, prompt);
+    let max_ctx = cfg["max_seq"];
+    let out = [];
+    for step in 0..max_new {
+        let n = len(ids);
+        if n >= max_ctx {
+            break;
+        }
+        let logits = vg_forward_logits(model, nn.tensor([ids]));
+        let rows = nn.tolist(logits);
+        let next = vg_argmax(rows[n - 1]);
+        let ch = tok["itos"][next];
+        if ch == "\n" {
+            break;
+        }
+        ids.push(next);
+        out.push(next);
+    }
+    return vg_decode(tok, out);
+}
+
+// 问答：把问题小写后套用训练时的 "q: ...\na: ..." 模板
+fn vg_answer(bundle, question: str, max_new: int) -> str {
+    let tok = bundle["tok"];
+    let prompt = "q: " + vg_sanitize(tok, question) + "\na: ";
+    return vg_generate(bundle["model"], bundle["cfg"], tok, prompt, max_new);
+}
+
+// ---------------- 内置问答语料（全部小写 ASCII，字符级分词） ----------------
+fn vg_qa_pairs() -> any {
+    return [
+        ["what is vesper?", "vesper is a local ai assistant."],
+        ["what is gloam?", "gloam is a small scripting language."],
+        ["what is gloam good at?", "logs, checks and ai scripts."],
+        ["what is vesper gpt?", "vesper gpt is a tiny gpt written in gloam."],
+        ["which layers does vesper gpt use?", "rmsnorm, gqa, rope and swiglu."],
+        ["who trains vesper gpt?", "gloam trains it with adamw."],
+        ["what is rope?", "rope rotates the positions of q and k."],
+        ["what is gqa?", "grouped query attention shares kv heads."],
+        ["what is swiglu?", "a gated mlp with silu and an up projection."],
+        ["what is rmsnorm?", "it normalizes by root mean square."],
+        ["which language is gloam written in?", "gloam is written in rust."],
+        ["does vesper gpt use a tokenizer?", "yes, a character tokenizer."],
+        ["how do you save vesper gpt?", "use vg_save_bundle to write a json file."],
+        ["how do you ask vesper gpt?", "run gloam examples/vesper_gpt.glm ask question."],
+        ["what is the copy task?", "predict the next token in a sequence."],
+        ["what is two plus three?", "five."],
+        ["what color is the sky?", "the sky is blue."],
+        ["say hello.", "hello, i am vesper gpt."],
+        ["what is a token?", "a token is one character of text."],
+        ["what is adamw?", "an optimizer with weight decay."],
+        ["what is the capital of france?", "paris."],
+        ["are you local?", "yes, i run locally without a network."],
+    ];
+}
+
+// 分词器字母表种子：保证常见小写字符都在词表里
+fn vg_alphabet_seed() -> str => "abcdefghijklmnopqrstuvwxyz0123456789 ,.?!'_-:;\n";
+

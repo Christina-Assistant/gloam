@@ -1,0 +1,111 @@
+// Vesper 风格 decoder-only Transformer 的 Gloam 实现入口（架构在 vesper_gpt_lib.glm）。
+// 对应 F:/AI/Vesper/forge/micro_forge.py 的 GPTModel：
+//   Pre-Norm 残差 + RMSNorm + GQA（n_kv_heads）+ RoPE + SwiGLU + 权重共享（tok_emb 兼作输出头）
+//
+// 用法：
+//   gloam examples/vesper_gpt.glm                 # 快速 copy 任务自检（架构前向/反向）
+//   gloam examples/vesper_gpt.glm train           # 训练小型问答模型并保存到 .gloam/models/vesper_gpt_qa.json
+//   gloam examples/vesper_gpt.glm ask "what is vesper?" "what is gloam?"
+//                                                 # 加载已保存模型，逐题贪心生成答案
+import "vesper_gpt_lib.glm";
+
+let MODEL_PATH = ".gloam/models/vesper_gpt_qa.json";
+
+// ---------------- copy 任务自检数据（同 micro_forge.make_copy_identity_dataset） ----------------
+let demo_rng = 2463534242;
+fn demo_next_rand() -> int {
+    demo_rng = (demo_rng * 1103515245 + 12345) % 2147483648;
+    return demo_rng;
+}
+
+fn demo_sample_batch(batch: int, seq_len: int, vocab: int) -> any {
+    let xs = [];
+    let ys = [];
+    for b in 0..batch {
+        let seq = [];
+        for t in 0..seq_len + 1 {
+            seq.push(demo_next_rand() % vocab);
+        }
+        let row = [];
+        for t in 0..seq_len {
+            row.push(to_float(seq[t]));
+        }
+        xs.push(row);
+        for t in 0..seq_len {
+            ys.push(to_float(seq[t + 1]));
+        }
+    }
+    return {"x": nn.tensor(xs), "y": nn.tensor(ys)};
+}
+
+fn demo_copy() {
+    let cfg = vg_cfg(16, 32, 2, 4, 2, 64, 16);
+    nn.seed(1234);
+    let model = vg_build_model(cfg);
+    let params = model["params"];
+    let opt = nn.adamw(params, 0.01, 0.01);
+    let batch = demo_sample_batch(16, 8, 16);
+    let first = 0.0;
+    let last = 0.0;
+    for step in 0..40 {
+        let loss = vg_forward(model, batch["x"], batch["y"]);
+        nn.step(opt, nn.grad(loss, params));
+        let value = nn.item(loss);
+        if step == 0 {
+            first = value;
+        }
+        last = value;
+    }
+    print(f"copy task demo: loss {first:.4f} -> {last:.4f}");
+}
+
+// ---------------- 训练问答模型并保存 ----------------
+fn train_qa() {
+    let pairs = vg_qa_pairs();
+    let texts = [];
+    for p in pairs {
+        texts.push("q: " + p[0] + "\na: " + p[1] + "\n");
+    }
+    texts.push(vg_alphabet_seed());
+    let tok = vg_build_tokenizer(texts);
+    let vocab = len(tok["itos"]);
+    // 小模型：2 层、dim 48、4 头 / 2 个 KV 头 GQA、FFN 96、上下文 80
+    let cfg = vg_cfg(vocab, 48, 2, 4, 2, 96, 80);
+    print(f"vocab {vocab}, pairs {len(pairs)}");
+    let model = vg_train_lm(cfg, tok, texts, 100, 0.02);
+    mkdir(".gloam/models");
+    vg_save_bundle(MODEL_PATH, model, cfg, tok);
+    print("saved model:", MODEL_PATH);
+    let bundle = {"model": model, "cfg": cfg, "tok": tok};
+    print("Q: what is vesper?");
+    print("A:", vg_answer(bundle, "what is vesper?", 64));
+}
+
+// ---------------- 加载模型并回答问题 ----------------
+fn ask_questions(questions: [str]) {
+    let bundle = vg_load_bundle(MODEL_PATH);
+    for q in questions {
+        print("Q:", q);
+        print("A:", vg_answer(bundle, q, 64));
+    }
+}
+
+let argv = args();
+let mode = "demo";
+if len(argv) > 0 {
+    mode = argv[0];
+}
+if mode == "train" {
+    train_qa();
+} else if mode == "ask" {
+    if exists(MODEL_PATH) {
+        ask_questions(slice(argv, 1, len(argv)));
+    } else {
+        print("model not found:", MODEL_PATH);
+        print("run first: gloam examples/vesper_gpt.glm train");
+    }
+} else if mode == "demo" {
+    demo_copy();
+} else {
+    print("usage: gloam examples/vesper_gpt.glm [demo|train|ask <question> ...]");
+}

@@ -82,6 +82,8 @@ pub const NATIVES: &[Native] = &[
     Native { name: "ceil", f: ceil },
     Native { name: "round", f: round },
     Native { name: "sqrt", f: sqrt },
+    Native { name: "sin", f: sin },
+    Native { name: "cos", f: cos },
     Native { name: "pow", f: pow },
     Native { name: "now", f: now },
     Native { name: "parse_time", f: parse_time },
@@ -156,6 +158,19 @@ pub const NATIVES: &[Native] = &[
     Native { name: "__nn_seed", f: crate::nn::builtin_seed },
     Native { name: "__nn_f32", f: crate::nn::builtin_f32 },
     Native { name: "__nn_f64", f: crate::nn::builtin_f64 },
+    Native { name: "__nn_reshape", f: crate::nn::builtin_reshape },
+    Native { name: "__nn_permute", f: crate::nn::builtin_permute },
+    Native { name: "__nn_matmul_t", f: crate::nn::builtin_matmul_t },
+    Native { name: "__nn_batched_matmul", f: crate::nn::builtin_batched_matmul },
+    Native { name: "__nn_slice", f: crate::nn::builtin_slice },
+    Native { name: "__nn_concat", f: crate::nn::builtin_concat },
+    Native { name: "__nn_mean", f: crate::nn::builtin_mean },
+    Native { name: "__nn_sigmoid", f: crate::nn::builtin_sigmoid },
+    Native { name: "__nn_sqrt", f: crate::nn::builtin_sqrt },
+    Native { name: "__nn_ones_param", f: crate::nn::builtin_ones_param },
+    Native { name: "__nn_rms_norm", f: crate::nn::builtin_rms_norm },
+    Native { name: "__nn_rope", f: crate::nn::builtin_rope },
+    Native { name: "__nn_swiglu", f: crate::nn::builtin_swiglu },
     Native { name: "__regex_is_match", f: crate::regex::builtin_is_match },
     Native { name: "__regex_find", f: crate::regex::builtin_find },
     Native { name: "__regex_find_all", f: crate::regex::builtin_find_all },
@@ -224,6 +239,9 @@ pub const NATIVES: &[Native] = &[
     Native { name: "__gpu_generate", f: crate::gpu::builtin_generate },
     Native { name: "__gpu_set_lr", f: crate::gpu::builtin_set_lr },
     Native { name: "__gpu_set_clip", f: crate::gpu::builtin_set_clip },
+    Native { name: "__gpu_rms_norm", f: crate::gpu::builtin_rms_norm },
+    Native { name: "__gpu_vesper_block", f: crate::gpu::builtin_vesper_block },
+    Native { name: "__gpu_tied_head", f: crate::gpu::builtin_tied_head },
 ];
 
 /// Built-ins written in Gloam. It is not type checked; `check_call` types its functions.
@@ -1072,6 +1090,16 @@ fn float_arg(name: &str, args: &[Value]) -> Result<f64, String> {
     }
 }
 
+fn sin(args: &[Value]) -> Result<Value, String> {
+    arity("sin", args, 1)?;
+    Ok(Value::Float(float_arg("sin", args)?.sin()))
+}
+
+fn cos(args: &[Value]) -> Result<Value, String> {
+    arity("cos", args, 1)?;
+    Ok(Value::Float(float_arg("cos", args)?.cos()))
+}
+
 fn to_int_result(name: &str, x: f64) -> Result<Value, String> {
     if x.is_finite() && x >= i64::MIN as f64 && x < -(i64::MIN as f64) {
         Ok(Value::Int(x as i64))
@@ -1852,7 +1880,7 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
                 _ => Err(bad(0, "a number")),
             }
         }
-        "sqrt" => {
+        "sqrt" | "sin" | "cos" => {
             arity(1)?;
             match &args[0].0 {
                 Type::Float | Type::Int | Type::Any => Ok(Type::Float),

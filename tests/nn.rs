@@ -514,3 +514,15 @@ ok
 "#;
     assert_eq!(eval(src), "[true, true, [2, 3]]");
 }
+
+#[test]
+fn vesper_style_gpt_architecture_runs_in_gloam() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let output = std::process::Command::new(gloam())
+        .arg(root.join("examples/vesper_gpt.glm"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("loss") && text.contains("->"), "{text}");
+}
