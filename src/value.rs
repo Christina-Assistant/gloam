@@ -130,7 +130,10 @@ impl Value {
             // Struct and enum types exist only in the checker, so this is shallow.
             | (Type::Named(_), Value::Map(_) | Value::Str(_))
             | (Type::EnumNs(_), Value::Map(_)) => true,
-            (Type::Fn { params, .. }, Value::Func(c)) => c.decl.params.len() == params.len(),
+            (Type::Fn { params, .. }, Value::Func(c)) => {
+                let required = c.decl.params.iter().filter(|p| p.default.is_none()).count();
+                params.len() >= required && params.len() <= c.decl.params.len()
+            }
             (Type::Fn { .. } | Type::Builtin(_), Value::Native(_) | Value::Func(_)) => true,
             _ => false,
         }
@@ -251,15 +254,68 @@ pub struct Env {
 
 impl Env {
     pub fn new(parent: Option<EnvRef>) -> EnvRef {
-        let env = Rc::new(RefCell::new(Env {
-            slots: Vec::new(),
-            parent,
-        }));
+        Self::new_with_slots(parent, Vec::new())
+    }
+
+    /// A scope whose slots are already sized (function call parameters): saves the
+    /// repeated `resize` allocations of `define` on the hot call path.
+    pub fn new_with_slots(parent: Option<EnvRef>, slots: Vec<Option<Value>>) -> EnvRef {
+        let env = Rc::new(RefCell::new(Env { slots, parent }));
         gc::track_env(&env);
         env
     }
 
+    /// A scope for a call whose function body creates no closures: the scope can
+    /// never be referenced by a closure, so it is not registered with the cycle
+    /// collector (the collector is conservative and still keeps its contents
+    /// alive through their reference counts).
+    pub fn new_with_slots_untracked(parent: Option<EnvRef>, slots: Vec<Option<Value>>) -> EnvRef {
+        Rc::new(RefCell::new(Env { slots, parent }))
+    }
+
+    /// A call scope for a function without closures, taken from a thread-local
+    /// pool of recycled scopes when one is available (the caller recycles it with
+    /// [`recycle`](Self::recycle) on return). Saves the scope allocation on every call.
+    pub fn new_call_pooled(parent: EnvRef, count: usize) -> EnvRef {
+        let pooled = ENV_POOL.with(|pool| pool.borrow_mut().pop());
+        match pooled {
+            Some(env) => {
+                {
+                    let mut scope = env.borrow_mut();
+                    scope.parent = Some(parent);
+                    scope.slots.clear();
+                    scope.slots.resize(count, None);
+                }
+                env
+            }
+            None => Rc::new(RefCell::new(Env {
+                slots: vec![None; count],
+                parent: Some(parent),
+            })),
+        }
+    }
+
+    /// Give back a call scope whose only reference is the caller's, so the next
+    /// closure-free call can reuse its allocation.
+    pub fn recycle(env: EnvRef) {
+        if Rc::strong_count(&env) != 1 || env.borrow().slots.capacity() > 16 {
+            return;
+        }
+        {
+            let mut scope = env.borrow_mut();
+            scope.parent = None;
+            scope.slots.clear();
+        }
+        ENV_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 64 {
+                pool.push(env);
+            }
+        });
+    }
+
     /// Bind slot `index` of this scope (`let`, parameters, hoisted functions).
+    #[inline]
     pub fn define(&mut self, index: u32, val: Value) {
         let i = index as usize;
         if i >= self.slots.len() {
@@ -269,6 +325,7 @@ impl Env {
     }
 
     /// Recursion depth is the lexical nesting depth, which the parser bounds.
+    #[inline]
     pub fn get(&self, slot: Slot) -> Option<Value> {
         if slot.depth == 0 {
             self.slots.get(slot.index as usize)?.clone()
@@ -283,6 +340,7 @@ impl Env {
 
     /// Overwrite an existing binding; returns the old value (so the caller can drop
     /// it after releasing the borrow), or `None` if the variable is not defined yet.
+    #[inline]
     pub fn assign(&mut self, slot: Slot, val: Value) -> Option<Value> {
         if slot.depth == 0 {
             self.slots.get_mut(slot.index as usize)?.as_mut().map(|v| std::mem::replace(v, val))
@@ -294,4 +352,9 @@ impl Env {
             self.parent.as_ref()?.borrow_mut().assign(up, val)
         }
     }
+}
+
+thread_local! {
+    /// Recycled call scopes (see `Env::new_call_pooled`).
+    static ENV_POOL: RefCell<Vec<EnvRef>> = const { RefCell::new(Vec::new()) };
 }

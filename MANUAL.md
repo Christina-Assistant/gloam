@@ -180,6 +180,9 @@ import "boot";
 | `package 'x' is not downloaded` | 执行 `gloam fetch` |
 | `cannot import ...` | 看括号里的实际路径是否正确 |
 | `match` 一直匹配不到 | 模板要匹配整行，前后加 `{_}`；花括号写两个 |
+| `unknown parameter 'x'` / `missing argument 'x'` | 命名参数写错名字或漏了必填参数；`fn f(a: int, b: int = 1)` 可用 `f(b: 2, a: 1)` 调用 |
+| `match on ... is not exhaustive` | 值模式 `match` 没覆盖完：补齐缺少的 enum 变体 / `true`/`false`，或加 `_ => {}` 兜底 |
+| `cannot mix log template arms with value patterns` | 一个 `match` 里要么全是日志模板（含 `{...}` 的字符串），要么全是值模式 |
 
 **两种路径的起点不同：** `import` 从当前脚本文件所在目录算起；`read_lines` 和 `expect timeline` 从运行命令时所在的目录算起。
 

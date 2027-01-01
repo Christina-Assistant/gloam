@@ -486,3 +486,31 @@ print(after < before, nn.logits_shape_marker_placeholder);
     assert!(lines[2].starts_with("16 [") || lines[2].ends_with(", 26]"), "{vm}");
     assert_eq!(lines[3], "true true");
 }
+
+#[test]
+fn f32_mode_matches_f64_approximately_and_trains() {
+    let src = r#"
+import "std/nn";
+nn.f64();
+nn.seed(7);
+let m1 = nn.sequential([nn.linear(4, 8), "relu", nn.linear(8, 3)]);
+let x = nn.tensor([[0.1, 0.2, 0.3, 0.4], [0.5, -0.1, 0.2, 0.0]]);
+let y = nn.tensor([0.0, 2.0]);
+let y1 = nn.tolist(nn.forward(m1, x));
+nn.f32();
+nn.seed(7);
+let m2 = nn.sequential([nn.linear(4, 8), "relu", nn.linear(8, 3)]);
+let y2 = nn.tolist(nn.forward(m2, x));
+let d = 0.0;
+for i in 0..2 { for j in 0..3 { let diff = abs(y1[i][j] - y2[i][j]); if diff > d { d = diff; } } }
+let p = nn.params(m2);
+let opt = nn.adamw(p, 0.05, 0.001);
+let before = nn.item(nn.cross_entropy(nn.forward(m2, x), y));
+for s in 0..40 { let loss = nn.cross_entropy(nn.forward(m2, x), y); nn.step(opt, nn.grad(loss, p)); }
+let after = nn.item(nn.cross_entropy(nn.forward(m2, x), y));
+let ok = [d < 0.01, after < before, nn.shape(nn.forward(m2, x))];
+nn.f64();
+ok
+"#;
+    assert_eq!(eval(src), "[true, true, [2, 3]]");
+}

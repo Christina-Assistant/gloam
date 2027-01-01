@@ -154,6 +154,13 @@ pub const NATIVES: &[Native] = &[
     Native { name: "__nn_step", f: crate::nn::builtin_step },
     Native { name: "__nn_accuracy", f: crate::nn::builtin_accuracy },
     Native { name: "__nn_seed", f: crate::nn::builtin_seed },
+    Native { name: "__nn_f32", f: crate::nn::builtin_f32 },
+    Native { name: "__nn_f64", f: crate::nn::builtin_f64 },
+    Native { name: "__regex_is_match", f: crate::regex::builtin_is_match },
+    Native { name: "__regex_find", f: crate::regex::builtin_find },
+    Native { name: "__regex_find_all", f: crate::regex::builtin_find_all },
+    Native { name: "__regex_replace", f: crate::regex::builtin_replace },
+    Native { name: "__regex_split", f: crate::regex::builtin_split },
     Native { name: "__nn_table", f: crate::nn::builtin_table },
     Native { name: "__nn_select", f: crate::nn::builtin_select },
     Native { name: "__nn_randperm", f: crate::nn::builtin_randperm },
@@ -1503,7 +1510,7 @@ pub fn check_call(name: &str, args: &[(Type, Span)], call: Span) -> Result<Type,
     // The result type of the function at `args[i]`, called with values of `given` types.
     let callback = |i: usize, given: &[Type]| match &args[i].0 {
         Type::Any | Type::Builtin(_) => Ok(Type::Any),
-        Type::Fn { params, ret }
+        Type::Fn { params, ret, .. }
             if params.len() == given.len() && params.iter().zip(given).all(|(p, g)| p.is_compatible(g)) =>
         {
             Ok((**ret).clone())

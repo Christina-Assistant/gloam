@@ -1265,6 +1265,20 @@ pub(crate) fn builtin_accuracy(args: &[Value]) -> Result<Value, String> {
     Ok(Value::Float(correct as f64 / n as f64))
 }
 
+/// `nn.f32()`: create tensors as f32 and run matrix products with the f32 kernel
+/// (half the memory traffic, twice the SIMD width). Elementwise ops compute in f64
+/// and store back as f32. Call it before building the model.
+pub(crate) fn builtin_f32(_args: &[Value]) -> Result<Value, String> {
+    tensor::set_f32_mode(true);
+    Ok(Value::Nil)
+}
+
+/// `nn.f64()`: back to the default f64 tensors.
+pub(crate) fn builtin_f64(_args: &[Value]) -> Result<Value, String> {
+    tensor::set_f32_mode(false);
+    Ok(Value::Nil)
+}
+
 pub(crate) fn builtin_seed(args: &[Value]) -> Result<Value, String> {
     if args.len() != 1 {
         return Err(format!("nn.seed() expects 1 argument, got {}", args.len()));
@@ -2297,6 +2311,8 @@ fn __std_nn_adamw(_nn: any, params: [Tensor], lr: float, weight_decay: float) ->
 fn __std_nn_step(_nn: any, opt: any, grads: [Tensor]) -> nil => __nn_step(opt, grads);
 fn __std_nn_accuracy(_nn: any, logits: Tensor, targets: Tensor) -> float => __nn_accuracy(logits, targets);
 fn __std_nn_seed(_nn: any, n: int) -> nil => __nn_seed(n);
+fn __std_nn_f32(_nn: any) -> nil => __nn_f32();
+fn __std_nn_f64(_nn: any) -> nil => __nn_f64();
 fn __std_nn_table(_nn: any, rows: [any], features: [str], label: str) -> any => __nn_table(rows, features, label);
 fn __std_nn_select(_nn: any, x: Tensor, y: Tensor, indices: [int]) -> any => __nn_select(x, y, indices);
 fn __std_nn_randperm(_nn: any, n: int, seed: int) -> [int] => __nn_randperm(n, seed);

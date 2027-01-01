@@ -68,6 +68,13 @@ pub enum Op {
     IterNext(u32),
     /// `[callee, args...] -> [result]`
     Call(u32),
+    /// Like `Call`, with the parameter name (or `None`) of each argument taken
+    /// from `chunk.call_specs[spec]` (named arguments).
+    CallNamed(u32, u32),
+    /// Pop a value; push whether it matches `chunk.patterns[i]`.
+    PatternTest(u32),
+    /// Pop a subject; push the k-th binding captured by `chunk.patterns[i]`.
+    PatternBind(u32, u32),
     Return,
     /// Until `PopTry`, a runtime error resumes at the target with its message pushed.
     PushTry(u32),
@@ -86,6 +93,10 @@ pub struct Chunk {
     pub names: Vec<Rc<str>>,
     pub types: Vec<Type>,
     pub fns: Vec<Rc<FnDecl>>,
+    /// Argument names for each `Op::CallNamed` site (one entry per argument).
+    pub call_specs: Vec<Rc<Vec<Option<Rc<str>>>>>,
+    /// Patterns of structured `match` arms (for `PatternTest` / `PatternBind`).
+    pub patterns: Vec<Rc<Pattern>>,
     /// Top-level chunks only: first instruction of each statement, so a runtime
     /// error can be mapped back to the statement that failed (P0-5).
     pub stmt_starts: Vec<usize>,
@@ -319,11 +330,43 @@ impl Compiler {
                         Op::IterNext(0)
                     }
                 };
+                let outer = self.depth;
+                // Without closures in the body nothing can capture the per-iteration
+                // scope, so one environment is pushed once and reused (the loop
+                // variable is redefined in slot 0 every iteration).
+                let reuse = !block_has_closure(body);
+                if reuse {
+                    self.emit(Op::PushScope, span);
+                    self.depth += 1;
+                }
                 let top = self.here();
                 self.emit(Op::Safepoint, span);
                 let exit = self.emit(next, span);
-                let breaks = self.iteration(body, top, span);
-                self.patch(exit);
+                let breaks;
+                if reuse {
+                    self.emit(Op::Define(0), span);
+                    self.loops.push(Loop {
+                        break_depth: outer,
+                        continue_depth: self.depth,
+                        breaks: Vec::new(),
+                        continues: Vec::new(),
+                    });
+                    self.block(body, false);
+                    let lp = self.loops.pop().expect("loop context");
+                    for at in lp.continues {
+                        self.patch(at);
+                    }
+                    self.emit(Op::Jump(top), span);
+                    // Only the exhausted path reaches the scope pop; `break`
+                    // already popped the scope itself (pop_scopes_to).
+                    self.patch(exit);
+                    self.depth -= 1;
+                    self.emit(Op::PopScope, span);
+                    breaks = lp.breaks;
+                } else {
+                    breaks = self.iteration(body, top, span);
+                    self.patch(exit);
+                }
                 for at in breaks {
                     self.patch(at);
                 }
@@ -368,6 +411,42 @@ impl Compiler {
                 self.depth -= 1;
                 self.emit(Op::PopScope, span);
                 self.patch(to_end);
+                return;
+            }
+            StmtKind::ValueMatch { subject, arms, subject_slot } => {
+                self.expr(subject);
+                let slot = subject_slot.get();
+                let name = self.name("@subject");
+                self.emit(Op::Define(slot), span);
+                let mut end_jumps = Vec::new();
+                for arm in arms {
+                    self.chunk.patterns.push(Rc::new(arm.pattern.clone()));
+                    let pi = self.chunk.patterns.len() as u32 - 1;
+                    self.emit(Op::Load(Slot { depth: 0, index: slot }, name), span);
+                    self.emit(Op::PatternTest(pi), arm.pattern.span);
+                    let to_next = self.emit(Op::JumpIfFalse(0), span);
+                    self.emit(Op::PushScope, span);
+                    self.depth += 1;
+                    let mut bindings = Vec::new();
+                    pattern_bindings(&arm.pattern, &mut bindings);
+                    for (k, (_, var_slot)) in bindings.into_iter().enumerate() {
+                        // The arm scope is a child of the scope holding the subject.
+                        self.emit(Op::Load(Slot { depth: 1, index: slot }, name), arm.pattern.span);
+                        self.emit(Op::PatternBind(pi, k as u32), arm.pattern.span);
+                        self.emit(Op::Define(var_slot.get()), arm.pattern.span);
+                    }
+                    self.block(&arm.body, want);
+                    self.depth -= 1;
+                    self.emit(Op::PopScope, span);
+                    end_jumps.push(self.emit(Op::Jump(0), span));
+                    self.patch(to_next);
+                }
+                if want {
+                    self.emit(Op::Nil, span);
+                }
+                for at in end_jumps {
+                    self.patch(at);
+                }
                 return;
             }
             StmtKind::Expr(expr) => {
@@ -476,9 +555,30 @@ impl Compiler {
             }
             ExprKind::Call { callee, args } => {
                 self.expr(callee);
-                args.iter().for_each(|a| self.expr(a));
-                self.emit(Op::Call(args.len() as u32), span);
+                let mut names: Vec<Option<Rc<str>>> = Vec::with_capacity(args.len());
+                let mut has_named = false;
+                for arg in args {
+                    match &arg.kind {
+                        ExprKind::NamedArg { name, value } => {
+                            has_named = true;
+                            names.push(Some(name.as_str().into()));
+                            self.expr(value);
+                        }
+                        _ => {
+                            names.push(None);
+                            self.expr(arg);
+                        }
+                    }
+                }
+                if has_named {
+                    self.chunk.call_specs.push(Rc::new(names));
+                    let spec = self.chunk.call_specs.len() as u32 - 1;
+                    self.emit(Op::CallNamed(args.len() as u32, spec), span);
+                } else {
+                    self.emit(Op::Call(args.len() as u32), span);
+                }
             }
+            ExprKind::NamedArg { value, .. } => self.expr(value),
         }
     }
 }

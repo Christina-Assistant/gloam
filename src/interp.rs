@@ -102,6 +102,18 @@ fn loop_body(value: Value, body: &[Stmt], env: &EnvRef) -> Result<bool, Signal> 
     }
 }
 
+/// Like `loop_body`, but reuses one scope across iterations (used when the body
+/// creates no closures, so nothing can capture a particular iteration's bindings).
+fn loop_body_reuse(value: Value, body: &[Stmt], scope: &EnvRef) -> Result<bool, Signal> {
+    gc::maybe_collect();
+    scope.borrow_mut().define(0, value);
+    match eval_block(body, scope) {
+        Ok(_) | Err(Signal::Continue) => Ok(false),
+        Err(Signal::Break) => Ok(true),
+        Err(other) => Err(other),
+    }
+}
+
 fn eval_stmt(stmt: &Stmt, env: &EnvRef) -> Flow {
     match &stmt.kind {
         StmtKind::Let { name, ty, expr, slot } => {
@@ -142,12 +154,18 @@ fn eval_stmt(stmt: &Stmt, env: &EnvRef) -> Flow {
             Ok(Value::Nil)
         }
         StmtKind::For { iter, body, .. } => {
+            let reuse = !block_has_closure(body);
+            let shared = if reuse { Some(Env::new(Some(Rc::clone(env)))) } else { None };
             match iter {
                 ForIter::Range(start, end) => {
                     let mut i = int_bound(start, env)?;
                     let end = int_bound(end, env)?;
                     while i < end {
-                        if loop_body(Value::Int(i), body, env)? {
+                        let broke = match &shared {
+                            Some(scope) => loop_body_reuse(Value::Int(i), body, scope)?,
+                            None => loop_body(Value::Int(i), body, env)?,
+                        };
+                        if broke {
                             break;
                         }
                         i += 1;
@@ -156,7 +174,11 @@ fn eval_stmt(stmt: &Stmt, env: &EnvRef) -> Flow {
                 ForIter::Each(collection) => {
                     let items = iter_items(&eval_expr(collection, env)?, collection.span)?;
                     for item in items {
-                        if loop_body(item, body, env)? {
+                        let broke = match &shared {
+                            Some(scope) => loop_body_reuse(item, body, scope)?,
+                            None => loop_body(item, body, env)?,
+                        };
+                        if broke {
                             break;
                         }
                     }
@@ -183,6 +205,24 @@ fn eval_stmt(stmt: &Stmt, env: &EnvRef) -> Flow {
             }
             other => other,
         },
+        StmtKind::ValueMatch { subject, arms, .. } => {
+            let value = eval_expr(subject, env)?;
+            for arm in arms {
+                if let Some(bound) = crate::match_value::capture(&arm.pattern, &value) {
+                    let scope = Env::new(Some(Rc::clone(env)));
+                    let mut bindings = Vec::new();
+                    pattern_bindings(&arm.pattern, &mut bindings);
+                    {
+                        let mut scope_ref = scope.borrow_mut();
+                        for ((_, slot), value) in bindings.into_iter().zip(bound) {
+                            scope_ref.define(slot.get(), value);
+                        }
+                    }
+                    return eval_block(&arm.body, &scope);
+                }
+            }
+            Ok(Value::Nil)
+        }
         StmtKind::Expr(expr) => Ok(eval_expr(expr, env)?),
     }
 }
@@ -225,24 +265,108 @@ pub(crate) fn check_let(name: &str, ty: &Type, val: &Value, span: Span) -> Resul
     }
 }
 
-/// Arity and parameter types of a call (P0-6): a value typed `any` statically is
-/// checked when it crosses into a typed parameter, so the error points at the call.
-pub(crate) fn check_args(decl: &FnDecl, args: &[Value], span: Span) -> Result<(), Error> {
-    if decl.params.len() != args.len() {
-        return Err(rt(
-            span,
-            format!("expected {} arguments, got {}", decl.params.len(), args.len()),
-        ));
-    }
-    for (i, (param, arg)) in decl.params.iter().zip(args).enumerate() {
-        if let Some(ty) = &param.ty {
-            if !arg.conforms(ty) {
-                return Err(rt(
-                    span,
-                    format!("argument {} expects {ty}, got {}", i + 1, arg.type_name()),
-                ));
+/// Bind evaluated arguments to `decl`'s parameters by position and name.
+/// `names[i]` is the parameter name of argument `i` (`None` for positional
+/// arguments; a shorter slice means all positional). Returns, for each parameter,
+/// the index of the supplied argument or `None` when its default is used.
+///
+/// Arity and parameter types are checked here (P0-6): a value typed `any`
+/// statically is checked when it crosses into a typed parameter, so the error
+/// points at the call.
+pub(crate) fn validate_call(
+    decl: &FnDecl,
+    args: &[Value],
+    names: &[Option<&str>],
+    span: Span,
+) -> Result<Vec<Option<usize>>, Error> {
+    let n = decl.params.len();
+    let any_named = names.iter().any(|name| name.is_some());
+    let any_default = decl.params.iter().any(|p| p.default.is_some());
+    let name_of = |i: usize| names.get(i).copied().flatten();
+    let mut bound: Vec<Option<usize>> = vec![None; n];
+    if !any_named && !any_default {
+        if args.len() != n {
+            return Err(rt(span, format!("expected {n} arguments, got {}", args.len())));
+        }
+        for (i, slot) in bound.iter_mut().enumerate() {
+            *slot = Some(i);
+        }
+    } else {
+        let mut next_pos = 0;
+        for ai in 0..args.len() {
+            match name_of(ai) {
+                None => {
+                    if next_pos >= n {
+                        return Err(rt(
+                            span,
+                            format!("expected at most {n} arguments, got {} positional", next_pos + 1),
+                        ));
+                    }
+                    bound[next_pos] = Some(ai);
+                    next_pos += 1;
+                }
+                Some(name) => {
+                    let Some(pi) = decl.params.iter().position(|p| p.name == name) else {
+                        return Err(rt(span, format!("unknown parameter '{name}'")));
+                    };
+                    if bound[pi].is_some() {
+                        return Err(rt(span, format!("argument '{name}' was given more than once")));
+                    }
+                    bound[pi] = Some(ai);
+                }
             }
         }
+    }
+    for (pi, param) in decl.params.iter().enumerate() {
+        match (bound[pi], &param.ty) {
+            (Some(ai), Some(ty)) => {
+                let arg = &args[ai];
+                if !arg.conforms(ty) {
+                    return Err(rt(
+                        span,
+                        format!("argument {} expects {ty}, got {}", pi + 1, arg.type_name()),
+                    ));
+                }
+            }
+            (None, _) if param.default.is_none() => {
+                return Err(rt(span, format!("missing argument '{}'", param.name)));
+            }
+            _ => {}
+        }
+    }
+    Ok(bound)
+}
+
+/// Define every parameter in `env` (slots `0..n`, as resolved by `resolve.rs`):
+/// supplied arguments as given, omitted ones by evaluating their default in order
+/// so a default may refer to earlier parameters.
+pub(crate) fn bind_call(
+    decl: &FnDecl,
+    args: &[Value],
+    bound: &[Option<usize>],
+    env: &EnvRef,
+    span: Span,
+) -> Result<(), Error> {
+    for (pi, param) in decl.params.iter().enumerate() {
+        let value = match bound[pi] {
+            Some(ai) => args[ai].clone(),
+            None => {
+                let Some(default) = &param.default else {
+                    return Err(rt(span, format!("missing argument '{}'", param.name)));
+                };
+                let value = eval_expr(default, env)?;
+                if let Some(ty) = &param.ty {
+                    if !value.conforms(ty) {
+                        return Err(rt(
+                            default.span,
+                            format!("default for '{}' expects {ty}, got {}", param.name, value.type_name()),
+                        ));
+                    }
+                }
+                value
+            }
+        };
+        env.borrow_mut().define(pi as u32, value);
     }
     Ok(())
 }
@@ -413,11 +537,25 @@ pub fn eval_expr(expr: &Expr, env: &EnvRef) -> Result<Value, Error> {
         ExprKind::Call { callee, args } => {
             let func = eval_expr(callee, env)?;
             let mut vals = Vec::with_capacity(args.len());
+            let mut names: Vec<Option<&str>> = Vec::with_capacity(args.len());
             for a in args {
-                vals.push(eval_expr(a, env)?);
+                match &a.kind {
+                    ExprKind::NamedArg { name, value } => {
+                        vals.push(eval_expr(value, env)?);
+                        names.push(Some(name.as_str()));
+                    }
+                    _ => {
+                        vals.push(eval_expr(a, env)?);
+                        names.push(None);
+                    }
+                }
             }
-            call_value(func, vals, span)
+            call_value_with_names(func, vals, &names, span)
         }
+        ExprKind::NamedArg { .. } => Err(rt(
+            span,
+            "a named argument is only allowed in a function call",
+        )),
     }
 }
 
@@ -543,31 +681,78 @@ fn tensor_binary(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Err
 }
 
 pub fn call_value(func: Value, args: Vec<Value>, span: Span) -> Result<Value, Error> {
+    call_value_with_names(func, args, &[], span)
+}
+
+/// Call with named arguments: `names[i]` is the parameter name for `args[i]`, or
+/// `None` for a positional argument.
+pub fn call_value_with_names(
+    func: Value,
+    args: Vec<Value>,
+    names: &[Option<&str>],
+    span: Span,
+) -> Result<Value, Error> {
     match func {
-        Value::Native(native) => (native.f)(&args).map_err(|msg| rt(span, msg)),
-        Value::Func(closure) => call_closure(&closure, args, span),
+        Value::Native(native) => {
+            if names.iter().any(|name| name.is_some()) {
+                return Err(rt(span, format!("{}() does not accept named arguments", native.name)));
+            }
+            (native.f)(&args).map_err(|msg| rt(span, msg))
+        }
+        Value::Func(closure) => call_closure(&closure, args, names, span),
         other => Err(rt(span, format!("cannot call a value of type {}", other.type_name()))),
     }
 }
 
-fn call_closure(closure: &Closure, args: Vec<Value>, span: Span) -> Result<Value, Error> {
+fn call_closure(
+    closure: &Closure,
+    args: Vec<Value>,
+    names: &[Option<&str>],
+    span: Span,
+) -> Result<Value, Error> {
     let decl = &closure.decl;
-    check_args(decl, &args, span)?;
-
+    let has_named = names.iter().any(|name| name.is_some());
+    let all_required = decl.params.iter().all(|p| p.default.is_none());
     let depth = DEPTH.with(Cell::get);
-    if depth >= MAX_CALL_DEPTH {
-        return Err(depth_exceeded(span));
-    }
-    gc::maybe_collect();
-
-    let call_env = Env::new(Some(Rc::clone(&closure.env)));
-    {
-        let mut scope = call_env.borrow_mut();
-        // Parameters are slots 0..n of the call environment (see resolve.rs).
-        for (i, arg) in args.into_iter().enumerate() {
-            scope.define(i as u32, arg);
+    // Parameters are slots 0..n of the call environment (see resolve.rs).
+    let call_env = if !has_named && all_required {
+        // Fast path: positional call, no defaults. Validate and build the
+        // parameter slots directly, reusing the caller's Vec.
+        let n = decl.params.len();
+        if args.len() != n {
+            return Err(rt(span, format!("expected {n} arguments, got {}", args.len())));
         }
-    }
+        for (i, param) in decl.params.iter().enumerate() {
+            if let Some(ty) = &param.ty {
+                if !args[i].conforms(ty) {
+                    return Err(rt(
+                        span,
+                        format!("argument {} expects {ty}, got {}", i + 1, args[i].type_name()),
+                    ));
+                }
+            }
+        }
+        if depth >= MAX_CALL_DEPTH {
+            return Err(depth_exceeded(span));
+        }
+        gc::maybe_collect();
+        let slots: Vec<Option<Value>> = args.into_iter().map(Some).collect();
+        let parent = Rc::clone(&closure.env);
+        if decl.body_has_closure() {
+            Env::new_with_slots(Some(parent), slots)
+        } else {
+            Env::new_with_slots_untracked(Some(parent), slots)
+        }
+    } else {
+        let bound = validate_call(decl, &args, names, span)?;
+        if depth >= MAX_CALL_DEPTH {
+            return Err(depth_exceeded(span));
+        }
+        gc::maybe_collect();
+        let env = Env::new(Some(Rc::clone(&closure.env)));
+        bind_call(decl, &args, &bound, &env, span)?;
+        env
+    };
     DEPTH.with(|d| d.set(depth + 1));
     let result = eval_block(&decl.body, &call_env);
     DEPTH.with(|d| d.set(depth));

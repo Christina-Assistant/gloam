@@ -9,7 +9,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone)]
 enum TypeDef {
     Struct(Vec<(String, Type)>),
-    Enum(Vec<String>),
+    /// Variants with their payload fields (`(variant, [(field, type)])`).
+    Enum(Vec<(String, Vec<(String, Type)>)>),
 }
 
 /// Scope stack of variable types. Cheap enough to clone for REPL rollback.
@@ -115,7 +116,7 @@ fn suggest_name<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -
 fn std_module_method(name: &str) -> Option<(&str, &str)> {
     let rest = name.strip_prefix("__std_")?;
     let (module, method) = rest.split_once('_')?;
-    if matches!(module, "ai" | "train" | "nn" | "gpu") && !method.is_empty() {
+    if matches!(module, "ai" | "train" | "nn" | "gpu" | "regex") && !method.is_empty() {
         Some((module, method))
     } else {
         None
@@ -181,10 +182,21 @@ pub fn hoist(stmts: &[Stmt], tenv: &mut TypeEnv) -> Result<(), Error> {
                 ..
             } => {
                 let ExprKind::Map(entries) = &expr.kind else { continue };
-                let variants = entries
+                let variants: Vec<(String, Vec<(String, Type)>)> = entries
                     .iter()
-                    .filter_map(|(k, _)| match &k.kind {
-                        ExprKind::Str(s) => Some(s.to_string()),
+                    .filter_map(|(k, v)| match &k.kind {
+                        ExprKind::Str(s) => {
+                            // Payload variants are stored as constructor lambdas.
+                            let fields = match &v.kind {
+                                ExprKind::Lambda(decl) => decl
+                                    .params
+                                    .iter()
+                                    .map(|p| (p.name.clone(), p.ty.clone().unwrap_or(Type::Any)))
+                                    .collect(),
+                                _ => Vec::new(),
+                            };
+                            Some((s.to_string(), fields))
+                        }
                         _ => None,
                     })
                     .collect();
@@ -221,7 +233,7 @@ fn known_type(ty: &Type, tenv: &TypeEnv, span: Span) -> Result<(), Error> {
             known_type(k, tenv, span)?;
             known_type(v, tenv, span)
         }
-        Type::Fn { params, ret } => {
+        Type::Fn { params, ret, .. } => {
             for p in params {
                 known_type(p, tenv, span)?;
             }
@@ -261,6 +273,9 @@ fn always_returns(stmts: &[Stmt]) -> bool {
                 && (matches!(cond.kind, ExprKind::Bool(true)) || always_returns(else_branch))
         }
         StmtKind::Try { body, handler, .. } => always_returns(body) && always_returns(handler),
+        StmtKind::ValueMatch { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|arm| always_returns(&arm.body))
+        }
         _ => false,
     })
 }
@@ -275,6 +290,19 @@ fn check_fn_body(decl: &FnDecl, tenv: &mut TypeEnv) -> Result<(), Error> {
     known_type(&ret, tenv, decl.span)?;
     tenv.push_scope();
     for p in &decl.params {
+        // A default may refer to earlier parameters, so it is checked before the
+        // parameter it belongs to is in scope.
+        if let Some(default) = &p.default {
+            let dt = check_expr(default, tenv)?;
+            if let Some(ty) = &p.ty {
+                if !ty.is_compatible(&dt) {
+                    return Err(Error::ty(
+                        default.span,
+                        format!("default for '{}' must be {ty}, got {dt}", p.name),
+                    ));
+                }
+            }
+        }
         tenv.define(p.name.clone(), p.ty.clone().unwrap_or(Type::Any));
     }
     tenv.ret_stack.push(ret.clone());
@@ -461,7 +489,329 @@ pub fn check_stmt(stmt: &Stmt, tenv: &mut TypeEnv) -> Result<Type, Error> {
             result?;
             Ok(Type::Nil)
         }
+        StmtKind::ValueMatch { subject, arms, .. } => {
+            let subject_ty = check_expr(subject, tenv)?;
+            let mut arm_types = Vec::with_capacity(arms.len());
+            for arm in arms {
+                tenv.push_scope();
+                let mut seen = HashSet::new();
+                let result = check_pattern(&arm.pattern, &subject_ty, tenv, &mut seen)
+                    .and_then(|()| check_block(&arm.body, tenv));
+                tenv.pop_scope();
+                arm_types.push(result?);
+            }
+            check_exhaustive(arms, &subject_ty, tenv, stmt.span)?;
+            Ok(unify(arm_types))
+        }
         StmtKind::Expr(expr) => check_expr(expr, tenv),
+    }
+}
+
+/// Check a value pattern against the subject's type, defining its bindings in
+/// the current (arm) scope. `seen` rejects a name bound twice in one pattern.
+fn check_pattern(
+    pat: &Pattern,
+    expected: &Type,
+    tenv: &mut TypeEnv,
+    seen: &mut HashSet<String>,
+) -> Result<(), Error> {
+    let bind = |name: &str, ty: Type, tenv: &mut TypeEnv, seen: &mut HashSet<String>, span: Span| -> Result<(), Error> {
+        if !seen.insert(name.to_string()) {
+            return Err(Error::ty(span, format!("variable '{name}' is bound twice in one pattern")));
+        }
+        tenv.define(name.to_string(), ty);
+        Ok(())
+    };
+    let literal = |actual: Type, what: &str, span: Span| -> Result<(), Error> {
+        if !expected.is_compatible(&actual) {
+            return Err(Error::ty(
+                span,
+                format!("pattern {what} cannot match a value of type {expected}"),
+            ));
+        }
+        Ok(())
+    };
+    match &pat.kind {
+        PatternKind::Wildcard => Ok(()),
+        PatternKind::Var { name, .. } => bind(name, expected.clone(), tenv, seen, pat.span),
+        PatternKind::Int(n) => literal(Type::Int, &n.to_string(), pat.span),
+        PatternKind::Float(x) => literal(Type::Float, &x.to_string(), pat.span),
+        PatternKind::Str(s) => literal(Type::Str, &format!("{s:?}"), pat.span),
+        PatternKind::Bool(b) => literal(Type::Bool, &b.to_string(), pat.span),
+        PatternKind::Nil => literal(Type::Nil, "nil", pat.span),
+        PatternKind::Variant {
+            enum_name,
+            variant,
+            tag,
+            args,
+            ..
+        } => {
+            let def = match expected {
+                Type::Any => tenv.types.get(enum_name).cloned(),
+                Type::Named(n) if n == enum_name => tenv.types.get(n).cloned(),
+                Type::Named(n) => {
+                    return Err(Error::ty(
+                        pat.span,
+                        format!("pattern '{tag}' matches enum '{enum_name}', but the value has type {n}"),
+                    ))
+                }
+                other => {
+                    return Err(Error::ty(
+                        pat.span,
+                        format!("pattern '{tag}' matches an enum, but the value has type {other}"),
+                    ))
+                }
+            };
+            let Some(TypeDef::Enum(variants)) = def else {
+                return Err(Error::ty(pat.span, format!("unknown enum '{enum_name}' in pattern")));
+            };
+            let Some((_, fields)) = variants.iter().find(|(v, _)| v == variant) else {
+                let names: Vec<&str> = variants.iter().map(|(v, _)| v.as_str()).collect();
+                let msg = match suggest_name(variant, names) {
+                    Some(found) => format!("enum '{enum_name}' has no variant '{variant}' (did you mean '{found}'?)"),
+                    None => format!("enum '{enum_name}' has no variant '{variant}'"),
+                };
+                return Err(Error::ty(pat.span, msg));
+            };
+            if args.len() != fields.len() {
+                return Err(Error::ty(
+                    pat.span,
+                    format!(
+                        "variant '{tag}' takes {} field(s), pattern has {}",
+                        fields.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            for (arg, (_, field_ty)) in args.iter().zip(fields) {
+                check_pattern(arg, field_ty, tenv, seen)?;
+            }
+            Ok(())
+        }
+        PatternKind::Struct { name, fields, rest } => {
+            let def = match expected {
+                Type::Any => tenv.types.get(name).cloned(),
+                Type::Named(n) if n == name => tenv.types.get(n).cloned(),
+                Type::Named(n) => {
+                    return Err(Error::ty(
+                        pat.span,
+                        format!("pattern '{name}{{..}}' matches struct '{name}', but the value has type {n}"),
+                    ))
+                }
+                other => {
+                    return Err(Error::ty(
+                        pat.span,
+                        format!("pattern '{name}{{..}}' matches a struct, but the value has type {other}"),
+                    ))
+                }
+            };
+            let Some(TypeDef::Struct(def_fields)) = def else {
+                return Err(Error::ty(pat.span, format!("unknown struct '{name}' in pattern")));
+            };
+            for (fname, sub) in fields {
+                let Some((_, field_ty)) = def_fields.iter().find(|(n, _)| n == fname) else {
+                    let names: Vec<&str> = def_fields.iter().map(|(n, _)| n.as_str()).collect();
+                    let msg = match suggest_name(fname, names) {
+                        Some(found) => format!("struct '{name}' has no field '{fname}' (did you mean '{found}'?)"),
+                        None => format!("struct '{name}' has no field '{fname}'"),
+                    };
+                    return Err(Error::ty(sub.span, msg));
+                };
+                check_pattern(sub, field_ty, tenv, seen)?;
+            }
+            if !rest {
+                let missing: Vec<&str> = def_fields
+                    .iter()
+                    .filter(|(n, _)| !fields.iter().any(|(f, _)| f == n))
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(Error::ty(
+                        pat.span,
+                        format!(
+                            "pattern for struct '{name}' is missing field(s) {} (add them or use ..)",
+                            missing.join(", ")
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        PatternKind::Map { entries } => {
+            let (key_ty, val_ty) = match expected {
+                Type::Map(k, v) => ((**k).clone(), (**v).clone()),
+                Type::Any => (Type::Any, Type::Any),
+                other => {
+                    return Err(Error::ty(
+                        pat.span,
+                        format!("map pattern cannot match a value of type {other}"),
+                    ))
+                }
+            };
+            for (key, sub) in entries {
+                let key_lit = match key {
+                    MapKey::Str(_) => Type::Str,
+                    MapKey::Int(_) => Type::Int,
+                    MapKey::Bool(_) => Type::Bool,
+                };
+                if !key_ty.is_compatible(&key_lit) {
+                    return Err(Error::ty(
+                        sub.span,
+                        format!("map pattern key has type {key_lit}, but the map's keys are {key_ty}"),
+                    ));
+                }
+                check_pattern(sub, &val_ty, tenv, seen)?;
+            }
+            Ok(())
+        }
+        PatternKind::List { items, rest } => {
+            let elem = match expected {
+                Type::List(t) => (**t).clone(),
+                Type::Any => Type::Any,
+                other => {
+                    return Err(Error::ty(
+                        pat.span,
+                        format!("list pattern cannot match a value of type {other}"),
+                    ))
+                }
+            };
+            for sub in items {
+                check_pattern(sub, &elem, tenv, seen)?;
+            }
+            if let Some(Rest { name: Some(name), .. }) = rest {
+                bind(name, Type::List(Box::new(elem)), tenv, seen, pat.span)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A pattern that matches every value of its type (ignoring literals' types).
+fn is_irrefutable(pattern: &Pattern) -> bool {
+    match &pattern.kind {
+        PatternKind::Wildcard | PatternKind::Var { .. } => true,
+        PatternKind::Variant { args, .. } => args.iter().all(is_irrefutable),
+        PatternKind::Struct { fields, .. } => fields.iter().all(|(_, p)| is_irrefutable(p)),
+        _ => false,
+    }
+}
+
+fn check_exhaustive(arms: &[MatchArm], subject_ty: &Type, tenv: &TypeEnv, span: Span) -> Result<(), Error> {
+    if arms
+        .iter()
+        .any(|arm| matches!(arm.pattern.kind, PatternKind::Wildcard | PatternKind::Var { .. }))
+    {
+        return Ok(());
+    }
+    let missing = |what: &str| {
+        if what.is_empty() {
+            Error::ty(span, format!("match on {subject_ty} is not exhaustive: add a _ arm"))
+        } else {
+            Error::ty(
+                span,
+                format!("match on {subject_ty} is not exhaustive: missing {what} (or add a _ arm)"),
+            )
+        }
+    };
+    match subject_ty {
+        Type::Nil => {
+            if arms.iter().any(|arm| matches!(arm.pattern.kind, PatternKind::Nil)) {
+                Ok(())
+            } else {
+                Err(missing("nil"))
+            }
+        }
+        Type::Bool => {
+            let t = arms.iter().any(|a| matches!(a.pattern.kind, PatternKind::Bool(true)));
+            let f = arms.iter().any(|a| matches!(a.pattern.kind, PatternKind::Bool(false)));
+            match (t, f) {
+                (true, true) => Ok(()),
+                (false, true) => Err(missing("true")),
+                (true, false) => Err(missing("false")),
+                (false, false) => Err(missing("true and false")),
+            }
+        }
+        Type::List(_) => {
+            // A list is covered when every length is: exact-length arms for
+            // 0..k plus a `[..]`-style arm with k leading irrefutable items.
+            let mut exact: HashSet<usize> = HashSet::new();
+            let mut rest_from: Option<usize> = None;
+            for arm in arms {
+                if let PatternKind::List { items, rest } = &arm.pattern.kind {
+                    if items.iter().all(is_irrefutable) {
+                        match rest {
+                            None => {
+                                exact.insert(items.len());
+                            }
+                            Some(_) => {
+                                rest_from = Some(rest_from.map_or(items.len(), |k: usize| k.min(items.len())));
+                            }
+                        }
+                    }
+                }
+            }
+            match rest_from {
+                Some(k) if (0..k).all(|len| exact.contains(&len)) => Ok(()),
+                _ => Err(missing("")),
+            }
+        }
+        Type::Named(name) => match tenv.types.get(name) {
+            Some(TypeDef::Enum(variants)) => {
+                let missing_variants: Vec<String> = variants
+                    .iter()
+                    .filter(|(v, fields)| {
+                        !arms.iter().any(|arm| match &arm.pattern.kind {
+                            PatternKind::Variant {
+                                enum_name,
+                                variant,
+                                args,
+                                ..
+                            } => enum_name == name
+                                && variant == v
+                                && args.len() == fields.len()
+                                && args.iter().all(is_irrefutable),
+                            _ => false,
+                        })
+                    })
+                    .map(|(v, fields)| {
+                        if fields.is_empty() {
+                            format!("{name}.{v}")
+                        } else {
+                            format!("{name}.{v}(..)")
+                        }
+                    })
+                    .collect();
+                if missing_variants.is_empty() {
+                    Ok(())
+                } else {
+                    Err(missing(&missing_variants.join(", ")))
+                }
+            }
+            Some(TypeDef::Struct(fields)) => {
+                let covered = arms.iter().any(|arm| match &arm.pattern.kind {
+                    PatternKind::Struct {
+                        name: pname,
+                        fields: pfields,
+                        rest,
+                    } => {
+                        pname == name
+                            && (*rest
+                                || fields
+                                    .iter()
+                                    .all(|(f, _)| pfields.iter().any(|(pf, _)| pf == f)))
+                            && pfields.iter().all(|(_, p)| is_irrefutable(p))
+                    }
+                    _ => false,
+                });
+                if covered {
+                    Ok(())
+                } else {
+                    Err(missing(&format!("a complete '{name}{{..}}' pattern")))
+                }
+            }
+            _ => Err(missing("")),
+        },
+        _ => Err(missing("")),
     }
 }
 
@@ -519,27 +869,61 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
             };
             match t {
                 Type::Named(name) => {
-                    let Some(TypeDef::Struct(fields)) = tenv.types.get(&name) else {
+                    let Some(def) = tenv.types.get(&name) else {
                         return Err(Error::ty(target.span, format!("cannot index into {name}")));
                     };
-                    let ExprKind::Str(field) = &index.kind else {
-                        let msg = format!("fields of struct '{name}' are written as .name");
-                        return Err(Error::ty(index.span, msg));
-                    };
-                    fields
-                        .iter()
-                        .find(|(n, _)| n.as_str() == &**field)
-                        .map(|(_, ty)| ty.clone())
-                        .ok_or_else(|| {
-                            let fields: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
-                            let msg = match suggest_name(&field, fields) {
-                                Some(found) => format!(
-                                    "struct '{name}' has no field '{field}' (did you mean '{found}'?)"
-                                ),
-                                None => format!("struct '{name}' has no field '{field}'"),
+                    match def {
+                        TypeDef::Struct(fields) => {
+                            let ExprKind::Str(field) = &index.kind else {
+                                let msg = format!("fields of struct '{name}' are written as .name");
+                                return Err(Error::ty(index.span, msg));
                             };
-                            Error::ty(index.span, msg)
-                        })
+                            fields
+                                .iter()
+                                .find(|(n, _)| n.as_str() == &**field)
+                                .map(|(_, ty)| ty.clone())
+                                .ok_or_else(|| {
+                                    let fields: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+                                    let msg = match suggest_name(&field, fields) {
+                                        Some(found) => format!(
+                                            "struct '{name}' has no field '{field}' (did you mean '{found}'?)"
+                                        ),
+                                        None => format!("struct '{name}' has no field '{field}'"),
+                                    };
+                                    Error::ty(index.span, msg)
+                                })
+                        }
+                        TypeDef::Enum(variants) => {
+                            // Payload fields are readable when every variant declares
+                            // the field; otherwise match on a variant first.
+                            let ExprKind::Str(field) = &index.kind else {
+                                let msg = format!("fields of enum '{name}' are written as .name");
+                                return Err(Error::ty(index.span, msg));
+                            };
+                            let mut found: Option<Type> = None;
+                            for (variant, fields) in variants {
+                                match fields.iter().find(|(n, _)| n.as_str() == &**field) {
+                                    Some((_, ty)) if found.is_none() => found = Some(ty.clone()),
+                                    Some((_, ty)) if found.as_ref() != Some(ty) => {
+                                        return Err(Error::ty(
+                                            index.span,
+                                            format!("field '{field}' has different types across variants of '{name}'"),
+                                        ))
+                                    }
+                                    Some(_) => {}
+                                    None => {
+                                        return Err(Error::ty(
+                                            index.span,
+                                            format!(
+                                                "field '{field}' is not on variant '{name}.{variant}'; match on a variant first"
+                                            ),
+                                        ))
+                                    }
+                                }
+                            }
+                            found.ok_or_else(|| Error::ty(index.span, format!("enum '{name}' has no field '{field}'")))
+                        }
+                    }
                 }
                 Type::EnumNs(name) => {
                     let Some(TypeDef::Enum(variants)) = tenv.types.get(&name) else {
@@ -549,11 +933,21 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
                         let msg = format!("variants of enum '{name}' are written as {name}.Variant");
                         return Err(Error::ty(index.span, msg));
                     };
-                    if variants.iter().any(|v| v.as_str() == &**variant) {
-                        Ok(Type::Named(name))
+                    if let Some((_, fields)) = variants.iter().find(|(v, _)| v == &**variant) {
+                        if fields.is_empty() {
+                            Ok(Type::Named(name))
+                        } else {
+                            // A payload variant is a constructor function.
+                            Ok(Type::Fn {
+                                params: fields.iter().map(|(_, t)| t.clone()).collect(),
+                                ret: Box::new(Type::Named(name)),
+                                names: fields.iter().map(|(n, _)| n.clone()).collect(),
+                                defaults: vec![false; fields.len()],
+                            })
+                        }
                     } else {
-                        let variants: Vec<&str> = variants.iter().map(String::as_str).collect();
-                        let msg = match suggest_name(&variant, variants) {
+                        let names: Vec<&str> = variants.iter().map(|(v, _)| v.as_str()).collect();
+                        let msg = match suggest_name(&variant, names) {
                             Some(found) => format!(
                                 "enum '{name}' has no variant '{variant}' (did you mean '{found}'?)"
                             ),
@@ -588,25 +982,75 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
         }
         ExprKind::Call { callee, args } => {
             let callee_ty = check_expr(callee, tenv)?;
-            let mut arg_types = Vec::with_capacity(args.len());
+            let mut supplied: Vec<(Option<&str>, Type, Span)> = Vec::with_capacity(args.len());
             for a in args {
-                arg_types.push((check_expr(a, tenv)?, a.span));
+                match &a.kind {
+                    ExprKind::NamedArg { name, value } => {
+                        supplied.push((Some(name.as_str()), check_expr(value, tenv)?, value.span));
+                    }
+                    _ => supplied.push((None, check_expr(a, tenv)?, a.span)),
+                }
             }
             match callee_ty {
                 Type::Any => Ok(Type::Any),
-                Type::Builtin(name) => builtins::check_call(name, &arg_types, span),
-                Type::Fn { params, ret } => {
-                    if params.len() != arg_types.len() {
-                        return Err(Error::ty(
-                            span,
-                            format!("expected {} arguments, got {}", params.len(), arg_types.len()),
-                        ));
+                Type::Builtin(name) => {
+                    if supplied.iter().any(|(n, _, _)| n.is_some()) {
+                        return Err(Error::ty(span, format!("builtin '{name}' does not accept named arguments")));
                     }
-                    for (i, (expected, (actual, arg_span))) in params.iter().zip(&arg_types).enumerate() {
+                    let arg_types: Vec<(Type, Span)> = supplied.into_iter().map(|(_, t, s)| (t, s)).collect();
+                    builtins::check_call(name, &arg_types, span)
+                }
+                Type::Fn {
+                    params,
+                    ret,
+                    names,
+                    defaults,
+                } => {
+                    if names.len() != params.len() {
+                        // A `fn(..)` annotation carries no parameter names: named
+                        // arguments are checked at run time instead.
+                        if supplied.iter().any(|(n, _, _)| n.is_some()) {
+                            let positional = supplied.iter().take_while(|(n, _, _)| n.is_none()).count();
+                            if positional > params.len() {
+                                return Err(Error::ty(
+                                    span,
+                                    format!("expected at most {} arguments, got {}", params.len(), positional),
+                                ));
+                            }
+                            for (i, (_, actual, arg_span)) in supplied.iter().take(positional).enumerate() {
+                                if !params[i].is_compatible(actual) {
+                                    return Err(Error::ty(
+                                        *arg_span,
+                                        format!("argument {} expects {}, got {actual}", i + 1, params[i]),
+                                    ));
+                                }
+                            }
+                            return Ok(*ret);
+                        }
+                        if params.len() != supplied.len() {
+                            return Err(Error::ty(
+                                span,
+                                format!("expected {} arguments, got {}", params.len(), supplied.len()),
+                            ));
+                        }
+                        for (i, (expected, (_, actual, arg_span))) in params.iter().zip(&supplied).enumerate() {
+                            if !expected.is_compatible(actual) {
+                                return Err(Error::ty(
+                                    *arg_span,
+                                    format!("argument {} expects {expected}, got {actual}", i + 1),
+                                ));
+                            }
+                        }
+                        return Ok(*ret);
+                    }
+                    let bound = map_supplied_args(params.len(), &names, &defaults, &supplied, span)?;
+                    for (pi, (expected, slot)) in params.iter().zip(&bound).enumerate() {
+                        let Some(ai) = slot else { continue };
+                        let (_, actual, arg_span) = &supplied[*ai];
                         if !expected.is_compatible(actual) {
                             return Err(Error::ty(
                                 *arg_span,
-                                format!("argument {} expects {expected}, got {actual}", i + 1),
+                                format!("argument {} expects {expected}, got {actual}", pi + 1),
                             ));
                         }
                     }
@@ -615,7 +1059,68 @@ pub fn check_expr(expr: &Expr, tenv: &mut TypeEnv) -> Result<Type, Error> {
                 other => Err(Error::ty(callee.span, format!("cannot call a value of type {other}"))),
             }
         }
+        ExprKind::NamedArg { .. } => Err(Error::ty(
+            span,
+            "a named argument is only allowed in a function call",
+        )),
     }
+}
+
+/// Map supplied call arguments onto parameters by position and name, checking
+/// unknown/duplicate/missing names. Shared shape with the runtime binder in
+/// `interp::validate_call`.
+fn map_supplied_args(
+    param_count: usize,
+    names: &[String],
+    defaults: &[bool],
+    supplied: &[(Option<&str>, Type, Span)],
+    span: Span,
+) -> Result<Vec<Option<usize>>, Error> {
+    let any_named = supplied.iter().any(|(n, _, _)| n.is_some());
+    let any_default = defaults.iter().any(|&d| d);
+    let mut bound: Vec<Option<usize>> = vec![None; param_count];
+    if !any_named && !any_default {
+        if supplied.len() != param_count {
+            return Err(Error::ty(
+                span,
+                format!("expected {param_count} arguments, got {}", supplied.len()),
+            ));
+        }
+        for (i, slot) in bound.iter_mut().enumerate() {
+            *slot = Some(i);
+        }
+        return Ok(bound);
+    }
+    let mut next_pos = 0;
+    for (ai, (name, _, _)) in supplied.iter().enumerate() {
+        match name {
+            None => {
+                if next_pos >= param_count {
+                    return Err(Error::ty(
+                        span,
+                        format!("expected at most {param_count} arguments, got {} positional", next_pos + 1),
+                    ));
+                }
+                bound[next_pos] = Some(ai);
+                next_pos += 1;
+            }
+            Some(name) => {
+                let Some(pi) = names.iter().position(|p| p == name) else {
+                    return Err(Error::ty(span, format!("unknown parameter '{name}'")));
+                };
+                if bound[pi].is_some() {
+                    return Err(Error::ty(span, format!("argument '{name}' was given more than once")));
+                }
+                bound[pi] = Some(ai);
+            }
+        }
+    }
+    for (pi, slot) in bound.iter().enumerate() {
+        if slot.is_none() && !defaults[pi] {
+            return Err(Error::ty(span, format!("missing argument '{}'", names[pi])));
+        }
+    }
+    Ok(bound)
 }
 
 /// Result type of `lt op rt` (shared by binary expressions and `op=` assignments).

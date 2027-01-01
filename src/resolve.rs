@@ -123,7 +123,12 @@ impl Pass {
 
     fn function(&mut self, decl: &FnDecl) -> Result<(), Error> {
         self.with_scope(|p| {
+            // Parameters are declared in order so a default expression can use
+            // earlier parameters (but not later ones).
             for param in &decl.params {
+                if let Some(default) = &param.default {
+                    p.expr(default)?;
+                }
                 p.current().declare(&param.name);
             }
             p.block(&decl.body)
@@ -178,6 +183,21 @@ impl Pass {
                     p.block(handler)
                 })
             }
+            StmtKind::ValueMatch { subject, arms, subject_slot } => {
+                self.expr(subject)?;
+                subject_slot.set(self.current().declare("@subject"));
+                for arm in arms {
+                    self.with_scope(|p| {
+                        let mut bindings = Vec::new();
+                        pattern_bindings(&arm.pattern, &mut bindings);
+                        for (name, slot) in bindings {
+                            slot.set(p.current().declare(name));
+                        }
+                        p.block(&arm.body)
+                    })?;
+                }
+                Ok(())
+            }
             StmtKind::Return(Some(expr)) | StmtKind::Expr(expr) => self.expr(expr),
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => Ok(()),
         }
@@ -212,6 +232,7 @@ impl Pass {
                 self.expr(callee)?;
                 args.iter().try_for_each(|a| self.expr(a))
             }
+            ExprKind::NamedArg { value, .. } => self.expr(value),
             ExprKind::Lambda(decl) => self.function(decl),
         }
     }

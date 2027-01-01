@@ -364,4 +364,255 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn f32_gemm_matches_naive_and_threads() {
+        for &(m, k, n) in &[(1, 1, 1), (3, 5, 7), (4, 16, 16), (7, 13, 9), (13, 70, 34), (70, 65, 130)] {
+            let a: Vec<f32> = data(m * k, 11 + m as u64).into_iter().map(|x| x as f32).collect();
+            let b: Vec<f32> = data(k * n, 13 + n as u64).into_iter().map(|x| x as f32).collect();
+            let expected = naive(&a.iter().map(|&x| x as f64).collect::<Vec<_>>(), m, k, &b.iter().map(|&x| x as f64).collect::<Vec<_>>(), n);
+            let mut out = vec![0.0f32; m * n];
+            matmul_f32(&a, m, k, &b, n, &mut out);
+            for (i, (x, e)) in out.iter().zip(&expected).enumerate() {
+                assert!((*x as f64 - e).abs() < 1e-3 * (1.0 + e.abs()), "shape ({m},{k},{n}) at {i}: {x} vs {e}");
+            }
+        }
+        let (m, k, n) = (64, 50, 48);
+        let a: Vec<f32> = data(m * k, 17).into_iter().map(|x| x as f32).collect();
+        let b: Vec<f32> = data(k * n, 19).into_iter().map(|x| x as f32).collect();
+        let mut serial = vec![0.0f32; m * n];
+        let mut threaded = vec![0.0f32; m * n];
+        matmul_f32_with_threads(&a, m, k, &b, n, &mut serial, 1);
+        matmul_f32_with_threads(&a, m, k, &b, n, &mut threaded, 4);
+        assert_eq!(serial, threaded);
+    }
+}
+
+// ---------------------------------------------------------------- f32 kernels
+
+/// `out = a @ b` in f32 for `a [m, k]`, `b [k, n]`, `out [m, n]` (row-major), using
+/// the same AVX2+FMA / threading scheme as the f64 path (8 floats per vector, so
+/// twice the throughput and half the memory traffic).
+pub fn matmul_f32(a: &[f32], m: usize, k: usize, b: &[f32], n: usize, out: &mut [f32]) {
+    let threads = if m.saturating_mul(k).saturating_mul(n) >= PARALLEL_MIN_OPS && m >= 8 {
+        let hw = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
+        hw.min(MAX_THREADS).min(m / 4).max(1)
+    } else {
+        1
+    };
+    matmul_f32_with_threads(a, m, k, b, n, out, threads);
+}
+
+pub fn matmul_f32_serial(a: &[f32], m: usize, k: usize, b: &[f32], n: usize, out: &mut [f32]) {
+    matmul_f32_with_threads(a, m, k, b, n, out, 1);
+}
+
+fn matmul_f32_with_threads(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    b: &[f32],
+    n: usize,
+    out: &mut [f32],
+    threads: usize,
+) {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b.len(), k * n);
+    debug_assert_eq!(out.len(), m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    if !simd_available() {
+        scalar_gemm_f32(a, m, k, b, n, out);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let threads = threads.max(1);
+        if threads == 1 {
+            // SAFETY: `simd_available()` checked AVX2 + FMA at run time.
+            unsafe { avx2_gemm_f32(a, b, k, n, out) };
+            return;
+        }
+        let chunk_rows = m.div_ceil(threads).div_ceil(4) * 4;
+        std::thread::scope(|scope| {
+            let mut row0 = 0usize;
+            for chunk in out.chunks_mut(chunk_rows * n) {
+                let rows = chunk.len() / n;
+                let a_rows = &a[row0 * k..(row0 + rows) * k];
+                scope.spawn(move || unsafe { avx2_gemm_f32(a_rows, b, k, n, chunk) });
+                row0 += rows;
+            }
+        });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = threads;
+        scalar_gemm_f32(a, m, k, b, n, out);
+    }
+}
+
+fn scalar_gemm_f32(a: &[f32], m: usize, k: usize, b: &[f32], n: usize, out: &mut [f32]) {
+    for i in 0..m {
+        let arow = &a[i * k..(i + 1) * k];
+        let drow = &mut out[i * n..(i + 1) * n];
+        for (p, &aip) in arow.iter().enumerate() {
+            if aip != 0.0 {
+                let brow = &b[p * n..(p + 1) * n];
+                for (d, &bv) in drow.iter_mut().zip(brow) {
+                    *d += aip * bv;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_gemm_f32(a: &[f32], b: &[f32], k: usize, n: usize, out: &mut [f32]) {
+    let mr = out.len() / n;
+    if mr == 0 || n == 0 {
+        return;
+    }
+    const ROW_BLOCK: usize = 64;
+    let mut packed = vec![0.0f32; k * 16];
+    let n16_end = (n / 16) * 16;
+    let mut j = 0;
+    while j < n16_end {
+        pack_b_panel_f32(b, k, n, j, &mut packed);
+        let mut ic = 0;
+        while ic < mr {
+            let i_end = (ic + ROW_BLOCK).min(mr);
+            let mut i = ic;
+            while i + 4 <= i_end {
+                kernel_f32_4x16(a, &packed, k, i, j, n, out);
+                i += 4;
+            }
+            while i < i_end {
+                kernel_f32_1x16(a, &packed, k, i, j, n, out);
+                i += 1;
+            }
+            ic = i_end;
+        }
+        j += 16;
+    }
+    if n16_end < n {
+        for i in 0..mr {
+            let arow = &a[i * k..(i + 1) * k];
+            for j in n16_end..n {
+                let mut sum = 0.0f32;
+                for (p, &aip) in arow.iter().enumerate() {
+                    sum += aip * *b.get_unchecked(p * n + j);
+                }
+                *out.get_unchecked_mut(i * n + j) = sum;
+            }
+        }
+    }
+}
+
+fn pack_b_panel_f32(b: &[f32], k: usize, n: usize, j: usize, packed: &mut [f32]) {
+    debug_assert!(j + 16 <= n);
+    for p in 0..k {
+        packed[p * 16..p * 16 + 16].copy_from_slice(&b[p * n + j..p * n + j + 16]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn kernel_f32_4x16(a: &[f32], packed: &[f32], k: usize, i: usize, j: usize, n: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let z = _mm256_setzero_ps();
+    let (mut r00, mut r01) = (z, z);
+    let (mut r10, mut r11) = (z, z);
+    let (mut r20, mut r21) = (z, z);
+    let (mut r30, mut r31) = (z, z);
+    let mut a0 = a.as_ptr().add(i * k);
+    let mut a1 = a.as_ptr().add((i + 1) * k);
+    let mut a2 = a.as_ptr().add((i + 2) * k);
+    let mut a3 = a.as_ptr().add((i + 3) * k);
+    let mut bp = packed.as_ptr();
+    let mut p = 0;
+    while p + 4 <= k {
+        let mut step = 0;
+        while step < 4 {
+            let b0 = _mm256_loadu_ps(bp);
+            let b1 = _mm256_loadu_ps(bp.add(8));
+            let va0 = _mm256_broadcast_ss(&*a0);
+            let va1 = _mm256_broadcast_ss(&*a1);
+            let va2 = _mm256_broadcast_ss(&*a2);
+            let va3 = _mm256_broadcast_ss(&*a3);
+            r00 = _mm256_fmadd_ps(va0, b0, r00);
+            r01 = _mm256_fmadd_ps(va0, b1, r01);
+            r10 = _mm256_fmadd_ps(va1, b0, r10);
+            r11 = _mm256_fmadd_ps(va1, b1, r11);
+            r20 = _mm256_fmadd_ps(va2, b0, r20);
+            r21 = _mm256_fmadd_ps(va2, b1, r21);
+            r30 = _mm256_fmadd_ps(va3, b0, r30);
+            r31 = _mm256_fmadd_ps(va3, b1, r31);
+            a0 = a0.add(1);
+            a1 = a1.add(1);
+            a2 = a2.add(1);
+            a3 = a3.add(1);
+            bp = bp.add(16);
+            step += 1;
+        }
+        p += 4;
+    }
+    while p < k {
+        let b0 = _mm256_loadu_ps(bp);
+        let b1 = _mm256_loadu_ps(bp.add(8));
+        let va0 = _mm256_broadcast_ss(&*a0);
+        let va1 = _mm256_broadcast_ss(&*a1);
+        let va2 = _mm256_broadcast_ss(&*a2);
+        let va3 = _mm256_broadcast_ss(&*a3);
+        r00 = _mm256_fmadd_ps(va0, b0, r00);
+        r01 = _mm256_fmadd_ps(va0, b1, r01);
+        r10 = _mm256_fmadd_ps(va1, b0, r10);
+        r11 = _mm256_fmadd_ps(va1, b1, r11);
+        r20 = _mm256_fmadd_ps(va2, b0, r20);
+        r21 = _mm256_fmadd_ps(va2, b1, r21);
+        r30 = _mm256_fmadd_ps(va3, b0, r30);
+        r31 = _mm256_fmadd_ps(va3, b1, r31);
+        a0 = a0.add(1);
+        a1 = a1.add(1);
+        a2 = a2.add(1);
+        a3 = a3.add(1);
+        bp = bp.add(16);
+        p += 1;
+    }
+    let op = out.as_mut_ptr();
+    _mm256_storeu_ps(op.add(i * n + j), r00);
+    _mm256_storeu_ps(op.add(i * n + j + 8), r01);
+    _mm256_storeu_ps(op.add((i + 1) * n + j), r10);
+    _mm256_storeu_ps(op.add((i + 1) * n + j + 8), r11);
+    _mm256_storeu_ps(op.add((i + 2) * n + j), r20);
+    _mm256_storeu_ps(op.add((i + 2) * n + j + 8), r21);
+    _mm256_storeu_ps(op.add((i + 3) * n + j), r30);
+    _mm256_storeu_ps(op.add((i + 3) * n + j + 8), r31);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn kernel_f32_1x16(a: &[f32], packed: &[f32], k: usize, i: usize, j: usize, n: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (mut r0, mut r1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let a0 = a.as_ptr().add(i * k);
+    let mut bp = packed.as_ptr();
+    for p in 0..k {
+        let b0 = _mm256_loadu_ps(bp);
+        let b1 = _mm256_loadu_ps(bp.add(8));
+        let va = _mm256_broadcast_ss(&*a0.add(p));
+        r0 = _mm256_fmadd_ps(va, b0, r0);
+        r1 = _mm256_fmadd_ps(va, b1, r1);
+        bp = bp.add(16);
+    }
+    let op = out.as_mut_ptr();
+    _mm256_storeu_ps(op.add(i * n + j), r0);
+    _mm256_storeu_ps(op.add(i * n + j + 8), r1);
 }

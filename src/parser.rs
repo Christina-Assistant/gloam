@@ -43,6 +43,10 @@ pub struct Session {
     pub(crate) loaded: HashSet<PathBuf>,
     /// The script being run; relative imports start from its directory.
     pub(crate) script: Option<PathBuf>,
+    /// Struct names seen so far, so `Point { x }` patterns parse in later inputs.
+    pub(crate) structs: HashSet<String>,
+    /// Enum name -> (variant, payload field names) for constructor calls and patterns.
+    pub(crate) enums: HashMap<String, Vec<(String, Vec<String>)>>,
 }
 
 /// Like [`parse`], within a session. Imported files are added to `sources`, also
@@ -51,6 +55,8 @@ pub fn parse_with(tokens: Vec<Tok>, session: &mut Session, sources: &mut Vec<Sou
     let mut parser = Parser::new(modules::apply_visibility(tokens, None)?);
     parser.macros = session.macros.clone();
     parser.loaded = session.loaded.clone();
+    parser.structs = session.structs.clone();
+    parser.enums = session.enums.clone();
     if let Some(script) = &session.script {
         parser.dir = script.parent().map(PathBuf::from).unwrap_or_default();
         parser.loading = script.canonicalize().into_iter().collect();
@@ -62,6 +68,8 @@ pub fn parse_with(tokens: Vec<Tok>, session: &mut Session, sources: &mut Vec<Sou
     let stmts = result?;
     session.macros = parser.macros;
     session.loaded = parser.loaded;
+    session.structs = parser.structs;
+    session.enums = parser.enums;
     Ok(stmts)
 }
 
@@ -87,6 +95,10 @@ pub struct Parser {
     depth: usize,
     macros: Macros,
     expansions: usize,
+    /// Struct and enum declarations seen so far (patterns and variant constructors
+    /// need them at parse time).
+    structs: HashSet<String>,
+    enums: HashMap<String, Vec<(String, Vec<String>)>>,
     /// Where relative imports start.
     dir: PathBuf,
     /// Files being imported right now, to catch cycles.
@@ -253,6 +265,8 @@ impl Parser {
             depth: 0,
             macros: Macros::new(),
             expansions: 0,
+            structs: HashSet::new(),
+            enums: HashMap::new(),
             dir: PathBuf::new(),
             loading: Vec::new(),
             loaded: HashSet::new(),
@@ -408,6 +422,8 @@ impl Parser {
                 Ok(Type::Fn {
                     params,
                     ret: Box::new(ret),
+                    names: Vec::new(),
+                    defaults: Vec::new(),
                 })
             }
             other => Err(Error::parse(
@@ -442,23 +458,32 @@ impl Parser {
         Ok(stmts)
     }
 
-    /// `match line { "boot {ms: int}ms" => body, .., _ => body }`
+    /// `match value { pattern => body, .. }`. A string arm containing `{` or `}`
+    /// switches the whole match to log-template mode (the classic behaviour, with
+    /// hole captures); otherwise the arms are value patterns: literals, `_`,
+    /// bindings, `[a, ..rest]`, `{"k": p}`, `Point { x, y }` and `Enum.Variant(p)`.
     fn parse_match(&mut self) -> Result<Stmt, Error> {
         self.enter()?;
         let start = self.advance().span;
         let subject = self.parse_expr()?;
         self.expect(&Token::LBrace)?;
-        let mut arms: Vec<(String, Span, Vec<Stmt>)> = Vec::new();
-        let mut fallback = Vec::new();
+        enum Head {
+            Template(String, Span),
+            Pattern(Pattern),
+            Wildcard(Span),
+        }
+        let mut heads: Vec<(Head, Vec<Stmt>)> = Vec::new();
         while self.peek() != &Token::RBrace {
-            let t = self.advance();
-            let pattern = match t.tok {
-                Token::Str(s) => Some(s),
-                Token::Ident(s) if s == "_" => None,
-                other => {
-                    let msg = format!("expected a pattern string or _, got {}", other.describe());
-                    return Err(Error::parse(t.span, msg));
+            let head = match self.peek().clone() {
+                Token::Str(s) => {
+                    let t = self.advance();
+                    Head::Template(s, t.span)
                 }
+                Token::Ident(ref name) if name == "_" => {
+                    let t = self.advance();
+                    Head::Wildcard(t.span)
+                }
+                _ => Head::Pattern(self.parse_pattern()?),
             };
             self.expect(&Token::FatArrow)?;
             // An arm is a block, or a single expression followed by `,`.
@@ -476,43 +501,277 @@ impl Parser {
                 }]
             };
             self.eat(&Token::Comma);
-            match pattern {
-                Some(pattern) => {
-                    if arms.len() >= MAX_NESTING {
-                        let msg = format!("too many match arms (limit {MAX_NESTING})");
-                        return Err(Error::parse(t.span, msg));
-                    }
-                    arms.push((pattern, t.span, body));
-                }
-                None => {
-                    fallback = body;
-                    if self.peek() != &Token::RBrace {
-                        return Err(Error::parse(self.span(), "the _ arm must come last"));
-                    }
-                }
-            }
+            heads.push((head, body));
         }
         self.expect(&Token::RBrace)?;
         self.leave();
-
-        // Each arm's `else` holds the arms after it.
-        let mut chain = fallback;
-        for (pattern, span, body) in arms.into_iter().rev() {
-            chain = match_arm(&pattern, span, body, chain)?;
+        if heads.is_empty() {
+            return Err(Error::parse(start, "a match needs at least one arm"));
         }
-        let mut block = vec![let_stmt("@line", None, subject, start)];
-        block.append(&mut chain);
-        Ok(Stmt {
-            kind: StmtKind::If {
-                cond: Expr {
-                    kind: ExprKind::Bool(true),
-                    span: start,
+
+        let template_mode = heads
+            .iter()
+            .any(|(head, _)| matches!(head, Head::Template(s, _) if s.contains(['{', '}'])));
+        if template_mode {
+            let total = heads.len();
+            let mut arms: Vec<(String, Span, Vec<Stmt>)> = Vec::new();
+            let mut fallback = Vec::new();
+            for (i, (head, body)) in heads.into_iter().enumerate() {
+                match head {
+                    Head::Template(pattern, span) => {
+                        if arms.len() >= MAX_NESTING {
+                            let msg = format!("too many match arms (limit {MAX_NESTING})");
+                            return Err(Error::parse(span, msg));
+                        }
+                        arms.push((pattern, span, body));
+                    }
+                    Head::Wildcard(span) => {
+                        if i + 1 != total {
+                            return Err(Error::parse(span, "the _ arm must come last"));
+                        }
+                        fallback = body;
+                    }
+                    Head::Pattern(pat) => {
+                        return Err(Error::parse(pat.span, "cannot mix log template arms with value patterns"));
+                    }
+                }
+            }
+            // Each arm's `else` holds the arms after it.
+            let mut chain = fallback;
+            for (pattern, span, body) in arms.into_iter().rev() {
+                chain = match_arm(&pattern, span, body, chain)?;
+            }
+            let mut block = vec![let_stmt("@line", None, subject, start)];
+            block.append(&mut chain);
+            return Ok(Stmt {
+                kind: StmtKind::If {
+                    cond: Expr {
+                        kind: ExprKind::Bool(true),
+                        span: start,
+                    },
+                    then_branch: block,
+                    else_branch: Vec::new(),
                 },
-                then_branch: block,
-                else_branch: Vec::new(),
+                span: start,
+            });
+        }
+
+        let arms: Vec<MatchArm> = heads
+            .into_iter()
+            .map(|(head, body)| {
+                let pattern = match head {
+                    Head::Template(s, span) => Pattern {
+                        kind: PatternKind::Str(s.into()),
+                        span,
+                    },
+                    Head::Wildcard(span) => Pattern {
+                        kind: PatternKind::Wildcard,
+                        span,
+                    },
+                    Head::Pattern(p) => p,
+                };
+                MatchArm { pattern, body }
+            })
+            .collect();
+        Ok(Stmt {
+            kind: StmtKind::ValueMatch {
+                subject,
+                arms,
+                subject_slot: Cell::new(0),
             },
             span: start,
         })
+    }
+
+    /// One value pattern for structured `match`.
+    fn parse_pattern(&mut self) -> Result<Pattern, Error> {
+        fn int_literal(n: u64, span: Span) -> Result<i64, Error> {
+            i64::try_from(n).map_err(|_| Error::parse(span, "integer literal out of range"))
+        }
+        fn negative_literal(n: u64, span: Span) -> Result<i64, Error> {
+            if n == (i64::MAX as u64) + 1 {
+                Ok(i64::MIN)
+            } else if n <= i64::MAX as u64 {
+                Ok(-(n as i64))
+            } else {
+                Err(Error::parse(span, "integer literal out of range"))
+            }
+        }
+        let t = self.advance();
+        let span = t.span;
+        let kind = match t.tok {
+            Token::Ident(name) if name == "_" => PatternKind::Wildcard,
+            Token::Ident(name) => {
+                if self.peek() == &Token::Dot {
+                    self.advance();
+                    let (variant, vspan) = self.expect_ident()?;
+                    let Some(variants) = self.enums.get(&name).cloned() else {
+                        return Err(Error::parse(
+                            span,
+                            format!("unknown enum '{name}' in pattern (declare the enum first)"),
+                        ));
+                    };
+                    let Some((_, fields)) = variants.iter().find(|(v, _)| v == &variant) else {
+                        return Err(Error::parse(vspan, format!("enum '{name}' has no variant '{variant}'")));
+                    };
+                    let has_parens = self.eat(&Token::LParen);
+                    let args = if has_parens {
+                        self.parse_list_of(&Token::RParen, Self::parse_pattern)?
+                    } else {
+                        Vec::new()
+                    };
+                    if !fields.is_empty() && !has_parens {
+                        return Err(Error::parse(
+                            vspan,
+                            format!(
+                                "variant '{name}.{variant}' expects {} field(s); write {name}.{variant}(..)",
+                                fields.len()
+                            ),
+                        ));
+                    }
+                    if args.len() != fields.len() {
+                        return Err(Error::parse(
+                            span,
+                            format!(
+                                "variant '{name}.{variant}' takes {} field(s), pattern has {}",
+                                fields.len(),
+                                args.len()
+                            ),
+                        ));
+                    }
+                    let base = name.split('@').next().unwrap_or(&name).to_string();
+                    let tag = format!("{base}.{variant}").into();
+                    PatternKind::Variant {
+                        enum_name: name,
+                        variant,
+                        tag,
+                        field_names: fields.clone(),
+                        args,
+                    }
+                } else if self.peek() == &Token::LBrace && self.structs.contains(&name) {
+                    self.advance();
+                    let mut fields: Vec<(String, Pattern)> = Vec::new();
+                    let mut rest = false;
+                    while self.peek() != &Token::RBrace {
+                        if self.eat(&Token::DotDot) {
+                            rest = true;
+                            break;
+                        }
+                        let (fname, fspan) = self.expect_ident()?;
+                        let pat = if self.eat(&Token::Colon) {
+                            self.parse_pattern()?
+                        } else {
+                            Pattern {
+                                kind: PatternKind::Var {
+                                    name: fname.clone(),
+                                    slot: Cell::new(0),
+                                },
+                                span: fspan,
+                            }
+                        };
+                        if fields.iter().any(|(f, _)| f == &fname) {
+                            return Err(Error::parse(fspan, format!("field '{fname}' appears twice in pattern")));
+                        }
+                        fields.push((fname, pat));
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RBrace)?;
+                    PatternKind::Struct { name, fields, rest }
+                } else {
+                    PatternKind::Var {
+                        name,
+                        slot: Cell::new(0),
+                    }
+                }
+            }
+            Token::Minus => {
+                let next = self.advance();
+                let Token::Int(n) = next.tok else {
+                    return Err(Error::parse(span, "expected an integer after '-' in pattern"));
+                };
+                PatternKind::Int(negative_literal(n, span)?)
+            }
+            Token::Int(n) => PatternKind::Int(int_literal(n, span)?),
+            Token::Float(x) => PatternKind::Float(x),
+            Token::Str(s) => PatternKind::Str(s.into()),
+            Token::True => PatternKind::Bool(true),
+            Token::False => PatternKind::Bool(false),
+            Token::Nil => PatternKind::Nil,
+            Token::LBracket => {
+                let mut items = Vec::new();
+                let mut rest = None;
+                while self.peek() != &Token::RBracket {
+                    if self.eat(&Token::DotDot) {
+                        let name = if matches!(self.peek(), Token::Ident(_)) {
+                            let (n, _) = self.expect_ident()?;
+                            Some(n)
+                        } else {
+                            None
+                        };
+                        rest = Some(Rest { name, slot: Cell::new(0) });
+                        self.eat(&Token::Comma);
+                        break;
+                    }
+                    items.push(self.parse_pattern()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RBracket)?;
+                PatternKind::List { items, rest }
+            }
+            Token::LBrace => {
+                let mut entries: Vec<(MapKey, Pattern)> = Vec::new();
+                while self.peek() != &Token::RBrace {
+                    let key_tok = self.advance();
+                    let key = match key_tok.tok {
+                        Token::Str(s) => MapKey::Str(s.into()),
+                        Token::Int(n) => MapKey::Int(int_literal(n, key_tok.span)?),
+                        Token::Minus => {
+                            let next = self.advance();
+                            let Token::Int(n) = next.tok else {
+                                return Err(Error::parse(key_tok.span, "expected an integer key after '-'"));
+                            };
+                            MapKey::Int(negative_literal(n, key_tok.span)?)
+                        }
+                        Token::True => MapKey::Bool(true),
+                        Token::False => MapKey::Bool(false),
+                        other => {
+                            return Err(Error::parse(
+                                key_tok.span,
+                                format!(
+                                    "map pattern keys must be string, int or bool literals, got {}",
+                                    other.describe()
+                                ),
+                            ))
+                        }
+                    };
+                    let duplicate = entries.iter().any(|(existing, _)| match (existing, &key) {
+                        (MapKey::Str(a), MapKey::Str(b)) => a == b,
+                        (MapKey::Int(a), MapKey::Int(b)) => a == b,
+                        (MapKey::Bool(a), MapKey::Bool(b)) => a == b,
+                        _ => false,
+                    });
+                    if duplicate {
+                        return Err(Error::parse(key_tok.span, "duplicate key in map pattern"));
+                    }
+                    self.expect(&Token::Colon)?;
+                    let pat = self.parse_pattern()?;
+                    entries.push((key, pat));
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RBrace)?;
+                PatternKind::Map { entries }
+            }
+            other => {
+                return Err(Error::parse(span, format!("expected a pattern, got {}", other.describe())))
+            }
+        };
+        Ok(Pattern { kind, span })
     }
 
     fn interpolate(&mut self, template: &str, span: Span) -> Result<Expr, Error> {
@@ -655,6 +914,7 @@ impl Parser {
             .or_else(|| crate::train::std_module(&path))
             .or_else(|| crate::nn::std_module(&path))
             .or_else(|| crate::gpu::std_module(&path))
+            .or_else(|| crate::regex::std_module(&path))
         {
             let key = PathBuf::from(format!("\0{path}"));
             if self.loading.contains(&key) {
@@ -910,12 +1170,13 @@ impl Parser {
             }
             self.expect(&Token::Colon)?;
             let ty = Some(self.parse_type()?);
-            params.push(Param { name: field, ty, span });
+            params.push(Param { name: field, ty, default: None, span });
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RBrace)?;
+        self.structs.insert(name.clone());
         let entries = params
             .iter()
             .map(|p| {
@@ -948,6 +1209,7 @@ impl Parser {
             span: start,
             slot: Cell::new(0),
             code: OnceCell::new(),
+            closure_free: OnceCell::new(),
             is_ctor: true,
         };
         Ok(Stmt {
@@ -956,27 +1218,106 @@ impl Parser {
         })
     }
 
-    /// `enum Name { A, B, .. }`
+    /// `enum Name { A, B(x: int, y: str), .. }` — unit variants are string constants
+    /// (`"Name.A"`), payload variants are constructor functions stored in the
+    /// enum's map. `Shape.Circle(1.0)` builds `{"$enum": "Shape.Circle", "x": 1.0}`.
     fn parse_enum(&mut self) -> Result<Stmt, Error> {
         let start = self.advance().span;
         let name = self.expect_type_name()?;
         self.expect(&Token::LBrace)?;
         let mut seen: Vec<String> = Vec::new();
         let mut entries: Vec<(Expr, Expr)> = Vec::new();
+        let mut info: Vec<(String, Vec<String>)> = Vec::new();
+        let base = name.split('@').next().unwrap_or(&name).to_string();
         while self.peek() != &Token::RBrace {
             let (variant, span) = self.expect_ident()?;
             if seen.contains(&variant) {
                 return Err(Error::parse(span, format!("duplicate variant '{variant}'")));
             }
+            let mut fields: Vec<Param> = Vec::new();
+            if self.eat(&Token::LParen) {
+                while self.peek() != &Token::RParen {
+                    let (field, fspan) = self.expect_ident()?;
+                    if fields.iter().any(|p| p.name == field) {
+                        return Err(Error::parse(fspan, format!("duplicate field '{field}'")));
+                    }
+                    self.expect(&Token::Colon)?;
+                    let ty = self.parse_type()?;
+                    fields.push(Param {
+                        name: field,
+                        ty: Some(ty),
+                        default: None,
+                        span: fspan,
+                    });
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
+            let field_names: Vec<String> = fields.iter().map(|p| p.name.clone()).collect();
             let key = Expr {
                 kind: ExprKind::Str(variant.as_str().into()),
                 span,
             };
-            let value = Expr {
-                kind: ExprKind::Str(format!("{}.{variant}", name.split('@').next().unwrap_or_default()).into()),
-                span,
+            let tag = format!("{base}.{variant}");
+            let value = if fields.is_empty() {
+                Expr {
+                    kind: ExprKind::Str(tag.into()),
+                    span,
+                }
+            } else {
+                let mut map_entries = vec![(
+                    Expr {
+                        kind: ExprKind::Str("$enum".into()),
+                        span,
+                    },
+                    Expr {
+                        kind: ExprKind::Str(tag.clone().into()),
+                        span,
+                    },
+                )];
+                for field in &fields {
+                    map_entries.push((
+                        Expr {
+                            kind: ExprKind::Str(field.name.as_str().into()),
+                            span: field.span,
+                        },
+                        Expr {
+                            kind: ExprKind::Ident {
+                                name: field.name.clone(),
+                                slot: Cell::new(Slot::UNRESOLVED),
+                            },
+                            span: field.span,
+                        },
+                    ));
+                }
+                let body_expr = Expr {
+                    kind: ExprKind::Map(map_entries),
+                    span,
+                };
+                let body = vec![Stmt {
+                    kind: StmtKind::Return(Some(body_expr)),
+                    span,
+                }];
+                let decl = FnDecl {
+                    name: Some(tag),
+                    params: fields,
+                    ret_ty: Some(Type::Named(name.clone())),
+                    body,
+                    span,
+                    slot: Cell::new(0),
+                    code: OnceCell::new(),
+                    closure_free: OnceCell::new(),
+                    is_ctor: false,
+                };
+                Expr {
+                    kind: ExprKind::Lambda(Rc::new(decl)),
+                    span,
+                }
             };
             entries.push((key, value));
+            info.push((variant.clone(), field_names));
             seen.push(variant);
             if !self.eat(&Token::Comma) {
                 break;
@@ -986,6 +1327,7 @@ impl Parser {
         if entries.is_empty() {
             return Err(Error::parse(start, format!("enum '{name}' needs at least one variant")));
         }
+        self.enums.insert(name.clone(), info);
         let expr = Expr {
             kind: ExprKind::Map(entries),
             span: start,
@@ -1016,7 +1358,7 @@ impl Parser {
         Ok(stmts)
     }
 
-    /// `(a: int, b, c: [str])`
+    /// `(a: int, b, c: [str] = [])` — parameters with defaults must come last.
     fn parse_params(&mut self) -> Result<Vec<Param>, Error> {
         self.expect(&Token::LParen)?;
         let mut params: Vec<Param> = Vec::new();
@@ -1030,13 +1372,63 @@ impl Parser {
             } else {
                 None
             };
-            params.push(Param { name, ty, span });
+            let default = if self.eat(&Token::Eq) {
+                Some(self.parse_expr()?)
+            } else {
+                if params.last().is_some_and(|p| p.default.is_some()) {
+                    return Err(Error::parse(
+                        span,
+                        format!("parameter '{name}' needs a default: it follows a parameter with one"),
+                    ));
+                }
+                None
+            };
+            params.push(Param { name, ty, default, span });
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RParen)?;
         Ok(params)
+    }
+
+    /// Call arguments: positional expressions, then optional `name: expr` named
+    /// arguments. Positional arguments may not follow a named one.
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, Error> {
+        let mut args: Vec<Expr> = Vec::new();
+        let mut seen_named = false;
+        while self.peek() != &Token::RParen {
+            let named = matches!(self.peek(), Token::Ident(_)) && self.peek_next() == &Token::Colon;
+            let arg = if named {
+                let (name, span) = self.expect_ident()?;
+                self.expect(&Token::Colon)?;
+                let value = self.parse_expr()?;
+                let full = join(span, value.span);
+                seen_named = true;
+                Expr {
+                    kind: ExprKind::NamedArg {
+                        name,
+                        value: Box::new(value),
+                    },
+                    span: full,
+                }
+            } else {
+                let arg = self.parse_expr()?;
+                if seen_named {
+                    return Err(Error::parse(
+                        arg.span,
+                        "positional argument follows a named argument",
+                    ));
+                }
+                arg
+            };
+            args.push(arg);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(args)
     }
 
     /// Everything after `fn` / `fn name`: parameters, optional `-> T`, then a block
@@ -1067,6 +1459,7 @@ impl Parser {
             span: start,
             slot: Cell::new(0),
             code: OnceCell::new(),
+            closure_free: OnceCell::new(),
             is_ctor: false,
         };
         Ok((Rc::new(decl), arrow))
@@ -1419,7 +1812,7 @@ impl Parser {
         loop {
             let start = expr.span;
             let next = if self.eat(&Token::LParen) {
-                let args = self.parse_list_of(&Token::RParen, Self::parse_expr)?;
+                let args = self.parse_call_args()?;
                 let end = self.prev_span();
                 Expr {
                     kind: ExprKind::Call {
@@ -1452,15 +1845,39 @@ impl Parser {
             } else if self.eat(&Token::Dot) {
                 let (name, name_span) = self.expect_ident()?;
                 let (kind, end) = if self.eat(&Token::LParen) {
-                    // `recv.name(a, b)` is `name(recv, a, b)`. Calls on the standard
-                    // module objects (`nn`, `gpu`, `train`, `ai`) are redirected to a
-                    // module-private symbol so they never collide with each other or
-                    // with local variables of the same name.
-                    let rest = self.parse_list_of(&Token::RParen, Self::parse_expr)?;
+                    // `Shape.Circle(1.0)` calls the variant constructor stored in the
+                    // enum's map (no method sugar). Other `recv.name(a, b)` is
+                    // `name(recv, a, b)`; calls on the standard module objects (`nn`,
+                    // `gpu`, `train`, `ai`) are redirected to a module-private symbol
+                    // so they never collide with each other or with local variables
+                    // of the same name.
+                    let rest = self.parse_call_args()?;
                     let end = self.prev_span();
+                    let is_enum_ctor =
+                        matches!(&expr.kind, ExprKind::Ident { name: recv, .. } if self.enums.contains_key(recv));
+                    if is_enum_ctor {
+                        let index = Expr {
+                            kind: ExprKind::Str(name.into()),
+                            span: name_span,
+                        };
+                        let callee = Expr {
+                            kind: ExprKind::Index {
+                                target: Box::new(expr),
+                                index: Box::new(index),
+                            },
+                            span: start,
+                        };
+                        (
+                            ExprKind::Call {
+                                callee: Box::new(callee),
+                                args: rest,
+                            },
+                            end,
+                        )
+                    } else {
                     let callee_name = match &expr.kind {
                         ExprKind::Ident { name: recv, .. }
-                            if matches!(recv.as_str(), "ai" | "train" | "nn" | "gpu") =>
+                            if matches!(recv.as_str(), "ai" | "train" | "nn" | "gpu" | "regex") =>
                         {
                             format!("__std_{recv}_{name}")
                         }
@@ -1482,6 +1899,7 @@ impl Parser {
                         },
                         end,
                     )
+                    }
                 } else {
                     // `recv.name` is `recv["name"]`.
                     let index = Expr {

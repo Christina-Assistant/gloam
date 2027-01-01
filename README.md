@@ -100,6 +100,18 @@ let squares = map(nums, square);
 
 `=>` 后面只能跟一个表达式；需要 `if` 等多条语句时用 `{ ... }` 块。函数声明会提升到所在块顶部，因此可以互相递归调用。
 
+参数可以带默认值，调用时也可以用 `名字: 值` 指定命名参数（位置参数必须写在命名参数之前；`struct` 构造和 `nn.*` 等模块函数同样支持命名参数）。默认值在每次调用时求值，并且可以引用前面的参数：
+
+```
+fn serve(port: int = 8080, host: str = "127.0.0.1") -> str => f"{host}:{port}";
+serve();                           // "127.0.0.1:8080"
+serve(9000);                       // "127.0.0.1:9000"
+serve(host: "0.0.0.0", port: 80);  // "0.0.0.0:80"
+
+fn window(n: int, width: int = n * 2) -> int => width;
+window(3);                         // 6
+```
+
 ### 控制流
 
 ```
@@ -193,7 +205,54 @@ print(p.x, p.y);                 // 3 4，运行时是字典 {"x": 3, "y": 4}
 
 enum Level { Info, Warn, Error }
 let lv: Level = Level.Warn;      // 变体是常量，值为 "Level.Warn"
+
+enum Shape { Circle(radius: float), Rect(w: float, h: float), Empty }
+let c = Shape.Circle(2.0);       // 带负载变体是构造函数：{"$enum": "Shape.Circle", "radius": 2.0}
+let r = Shape.Rect(h: 4.0, w: 3.0);   // 构造函数同样支持命名参数
 ```
+
+### 结构化 `match` 与带负载 enum
+
+`match` 有两种用法：字符串模板里含 `{` / `}` 时是日志模板（见下文）；否则按**值模式**匹配任意值：
+
+```
+enum Shape { Circle(radius: float), Rect(w: float, h: float), Empty }
+
+fn area(s: Shape) -> float {
+    match s {                            // 穷尽性在编译期检查：必须覆盖所有变体或写 _
+        Shape.Circle(r) => { return 3.0 * r * r; }
+        Shape.Rect(w, h) => { return w * h; }
+        Shape.Empty => { return 0.0; }
+    }
+}
+
+fn kind(xs: [any]) -> str {
+    match xs {
+        [] => { "empty" }
+        [only] => { f"one: {only}" }
+        [head, ..tail] => { f"{head} + {len(tail)} more" }
+    }
+}
+
+let ev = from_json("{\"kind\": \"error\", \"service\": \"api\", \"ms\": 120}");
+match ev {
+    {"kind": "error", "service": svc, "ms": ms} => { print("error:", svc, ms); }
+    {"kind": "ok"} => { print("ok"); }
+    _ => { print("other"); }
+}
+
+struct Point { x: int, y: int }
+match Point(1, 2) {
+    Point { x, y: 2 } => { print("x =", x); }   // 简写绑定 / 嵌套模式 / `..` 忽略其余字段
+    Point { x: px, .. } => { print("px =", px); }
+}
+```
+
+- 模式：字面量（`int`/`float`/`str`/`bool`/`nil`）、`_`、变量绑定 `x`、列表 `[a, b]` / `[head, ..rest]`、字典 `{"k": pat}`（多余键忽略，键为字符串/整数/布尔字面量）、struct `Point { x, y }`（缺省字段须列全或写 `..`）、枚举变体 `Shape.Circle(r)`。
+- 同一模式里变量不能重复绑定；绑定只在对应分支内可见。
+- `bool`、enum、struct、list（`[]`/`[x]`/`[head, ..rest]` 组合）等可判定穷尽的类型会在 `gloam check` 时检查遗漏，其它类型（`int`/`str`/`any` 等）需要 `_` 或变量兜底。
+- 带负载 enum 的值是 `{"$enum": "Shape.Circle", ...字段}` 的字典，相等比较、JSON 序列化都可用；无负载变体仍是字符串常量。
+- 分支体可以是 `{ ... }` 块或单个表达式；分支里的 `break`/`continue`/`return` 与普通控制流一致。
 
 ## 日志分析
 
@@ -219,7 +278,7 @@ for line in read_lines(args()[0]) {
 print("超时项:", slow);
 ```
 
-`_ => {}` 是默认分支，必须写在最后。
+模板模式下 `_ => {}` 是默认分支，必须写在最后（值模式 `match` 见上文，`_` 可放在任意位置）。
 
 ### 启动时序检查 `expect timeline`
 
@@ -253,6 +312,7 @@ print("音频服务启动正常");
 | 模型训练 | `import "std/train";`：`train.fit`、`train.predict`、`train.models`、`train.model`、`train.weights`、`train.layer_weights` |
 | GPU（可选） | `cargo build --release --features cuda` 后 `import "std/gpu";`：张量 `gpu.from_list/upload/download/dims/value/to_list`、算子 `gpu.mm/activation/normalize/loss/view/t`、训练 `gpu.set_seed/dense/norm/conv/embed/self_attention/block/drop/flatten/set_training/net/fwd/trainable/opt_sgd/opt_adamw/update/score/dataset/batch/perm`，`GpuTensor` 类型与 `+ - * /`、一元 `-`、`==/!=` 运算符 |
 | 张量 / 自动求导 | `import "std/nn";`：`nn.tensor`、`nn.zeros`、`nn.matmul`、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`、`nn.cross_entropy`、`nn.linear`、`nn.sequential`、`nn.forward`、`nn.params`、`nn.grad`、`nn.sgd`、`nn.adamw`、`nn.step`、`nn.table`、`nn.select`、`nn.randperm`、`nn.save`、`nn.load`、`nn.conv2d`、`nn.dropout`、`nn.train`、`nn.eval`、`nn.layer_norm`、`nn.embedding`、`nn.attention`、`nn.transformer_block`、`nn.gelu`、`nn.flatten`、`nn.tokenizer`、`nn.encode`、`nn.decode`、`nn.save_tokenizer`、`nn.load_tokenizer`、`nn.save_safetensors`、`nn.load_safetensors` |
+| 正则 | `import "std/regex";`：`regex.is_match(text, pattern)`、`regex.find(text, pattern)` → `{start, end, text}` 或 `nil`、`regex.find_all(text, pattern)` → `[str]`、`regex.replace(text, pattern, replacement)`、`regex.split(text, pattern)`。支持字面量、`.`、`[a-z]`/`[^...]`、`\d \w \s \D \W \S`、`^ $`、`|`、`(...)`/`(?:...)`、`* + ? {m,n}`（可加 `?` 懒惰）；不含反向引用/环视，由 Pike VM 线性时间执行，不会回溯爆炸 |
 | JSON | `to_json(x)`、`from_json(s)` |
 | 错误 | `fail(msg)` |
 
@@ -384,6 +444,7 @@ nn.save("iris_mlp_script", net, {"features": features, "label": "species",
     "classes": data["classes"], "loss": 0.0, "accuracy": nn.accuracy(logits, y), "samples": 60});
 ```
 
+- **精度模式**：默认 f64；在建模前调用 `nn.f32()` 后新建的张量改用 f32 存储（显存/内存减半，矩阵乘走 8 路 AVX2 f32 内核，1024×1024 矩阵乘约快 2 倍），逐元素算子仍在 f64 中计算再存回 f32；`nn.f64()` 恢复默认。已有张量保持各自的存储类型，读取时自动转换
 - **Tensor**：`nn.tensor(嵌套列表)`、`nn.zeros(shape)`、`nn.ones(shape)`、`nn.shape(t)`、`nn.tolist(t)`、`nn.item(t)`（单元素）；静态类型注释 `Tensor` 可用（`let x: Tensor = ...`）。`+ - * /` 支持张量与张量或标量（NumPy 风格广播），一元 `-`，`==`/`!=` 比较数值
 - **可微算子**：`nn.matmul`（2D）、`nn.transpose`、`nn.relu`、`nn.tanh`、`nn.softmax`（最后一维）、`nn.cross_entropy(logits, targets)`（`logits` 为 `[N, C]`，`targets` 为 `[N]` 类别索引或 `[N, C]` one-hot，返回 0 维张量）
 - **自动求导**：算子结果记录父节点和反向规则，`nn.grad(loss, params)` 从标量 loss 反向传播，返回与参数同形状的梯度张量（loss 没用到的参数给全 0）
@@ -495,9 +556,59 @@ print(inc.service, inc.ms);                                            // audio 
 - 普通脚本可用 `exec(cmd, args)` 运行系统命令（`--sandbox` 与 `gloam do` 下禁用）；`adb` 等外部工具需自行安装
 - 普通脚本不能发起网络请求；只有 AI 模块（`std/ai`、`gloam do`）会访问模型服务：`http://` 默认可用，`https://` 需要 `cargo build --release --features tls`（默认零依赖构建仍只支持 http），`gloam fetch` 使用系统 git
 - `int` 与 `float` 不会隐式互转，需显式 `to_int` / `to_float`
-- 没有继承或对象方法；`struct` 是构造器，`enum` 是常量集合
-- `match` 只匹配字符串行，不能匹配任意值
+- 没有类、继承、方法或泛型；`struct` 是构造器（运行时为 map），`enum` 支持无负载变体与带负载构造函数（运行时为字符串 / 带 `$enum` 标记的 map）
+- `std/regex` 是 RE2 风格子集：不支持反向引用与环视；`match` 的值模式暂不支持分支守卫与 `|` 或模式
+- 异常仍是字符串消息，没有自定义错误类型，也没有 `finally`/`defer`
 - 脚本可以读写本机任意文件：运行别人的脚本或共享/Git 上的包前请先看内容
+
+## 与 Python 对比
+
+**性能**（同一台机器：Intel i7-14650HX / Windows 11，Python 3.13.3，release 构建；每次取 5 次最好成绩，包含进程启动；不同机器/散热条件下数值会有波动，仅作量级参考）：
+
+| 场景 | gloam | Python | 结果 |
+|---|---|---|---|
+| 启动（空脚本） | 4.9 ms | 35.5 ms | gloam 快 7.2× |
+| 算术循环 200 万次 `s += i` | 92.2 ms | 119.9 ms | gloam 快 1.30× |
+| 函数调用 50 万次 | 61.9 ms | 59.7 ms | 基本持平（Python 快 4%） |
+| `list.push` 20 万次 | 19.4 ms | 43.3 ms | gloam 快 2.2× |
+| `join` + `split` 5 万条 | 24.1 ms | 37.5 ms | gloam 快 1.6× |
+| 字符串拼接 2 万次 | 11.8 ms | 35.5 ms | gloam 快 3.0× |
+| 读 10 万行日志 + `contains` 过滤 | 26.2 ms | 46.2 ms | gloam 快 1.8× |
+| 10 万行日志 `match` 模板抽取 vs `re` | 187.7 ms | 354.2 ms | gloam 快 1.9× |
+| `regex.find_all` 扫描 10 万个匹配 | 30.7 ms | 43.1 ms | gloam 快 1.4× |
+| 10 万行逐行 `regex.is_match` vs `re.match` | 198.4 ms | 73.2 ms | Python 快 2.7× |
+| `unique` 5 万条去重 | 13.1 ms | 35.3 ms | gloam 快 2.7× |
+| `sort` 5 万条 | 12.6 ms | 36.7 ms | gloam 快 2.9× |
+| `map` 10 万次闭包 | 28.8 ms | 38.9 ms | gloam 快 1.35× |
+| `filter` 10 万次闭包 | 28.4 ms | 38.5 ms | gloam 快 1.36× |
+| JSON 解析 + 编码 2 万对象 | 28.3 ms | 51.2 ms | gloam 快 1.8× |
+
+**张量 / 训练**（同一台机器，CPU；`nn.f32()` 为 f32 存储 + f32 AVX2 内核）：
+
+| 场景 | gloam | numpy / PyTorch |
+|---|---|---|
+| 1024×1024 f64 矩阵乘（多线程） | 9.7 ms | numpy f64 8.5 ms；torch f64 5.8 ms |
+| 1024×1024 f32 矩阵乘（多线程，`nn.f32()`） | 5.0 ms | torch f32 2.9 ms（gloam 慢约 1.7×，已快于 numpy f64） |
+| 中等 Transformer 训练（T=128, D=128, 2 层, 5 步） | 0.157 s（f32）/ 0.172 s（f64） | PyTorch CPU 单线程 0.02–0.08 s（含融合注意力） |
+| 极小 Transformer 训练 30 步 + 生成（T=24, D=48） | 0.19 s | PyTorch 单线程约 1.9 s、多线程约 0.12 s |
+
+实现要点：VM 在循环体不含闭包时复用单个环境（省掉每轮一次环境分配与 GC 登记）、调用路径使用环境池化 / 栈上参数校验 / 原生调用零拷贝、算术走内联整数快路径、GC 触发改为无锁布尔位；矩阵乘运行时检测 AVX2+FMA，4×8（f64）/4×16（f32）分块微内核 + B 面板打包 + 多线程；`linear` 融合、`matmul_t` 免转置物化、`nn.generate` 关闭建图。日志模板匹配是 O(模板×行长) 的动态规划，不回溯。
+
+**语言与工程能力对比**
+
+| 维度 | gloam | Python |
+|---|---|---|
+| 部署 | 单文件 exe，零运行时依赖 | 需要解释器 + venv/依赖管理 |
+| 类型检查 | 内置渐进类型，执行前 `gloam check` 报错；`int`/`float` 不混算、整数溢出报错；双后端行为对拍 | 动态类型，静态检查靠 mypy/pyright 等外部工具 |
+| 模式匹配 | 日志模板（类型化捕获）+ 值模式（字面量/列表/字典/struct/带负载 enum），穷尽性编译期检查 | 3.10+ `match/case` 有守卫与 `|`，但无穷尽性/静态类型检查 |
+| 函数参数 | 位置参数 + 默认值 + 命名参数（`struct`、`std/*` 模块同样支持） | 同左，另有 `*args`/`**kwargs`、重载风格 |
+| 领域构造 | `duration`/`datetime` 独立类型、`expect timeline`、`std/regex` 内置 | 需库（re/datetime）或手写 |
+| AI 工作流 | `std/ai` + 录制回放缓存 + 沙箱 + 技能库/蒸馏/`gloam do` 一体化，可离线复现 | 需自行组合 SDK、缓存与沙箱 |
+| 训练 DSL | `std/nn`（f64/f32、AVX2、自动求导）+ `std/train` 零安装；可选 CUDA `std/gpu` | numpy/PyTorch 生态完整、大规模训练与丰富算子 |
+| 缺少的 | 类/方法/泛型、异常类型与 `finally`、生成器/推导式、线程/async、文件系统/HTTP/数据库等标准库模块、包生态 | — |
+| 正则在逐行短文本上 | 比 Python 的 C 实现慢约 2–3× | Python 更快 |
+| 循环/函数调用 | 循环与闭包高阶函数已快于 CPython；函数调用已基本追平 | 热循环仍非常强（3.13 特化解释器） |
+| 大矩阵/大模型训练 | 与 OpenBLAS 单线程同级，f32 接近但仍慢于 torch 多线程 + oneDNN | PyTorch 更快，生态更全 |
 
 ## 示例
 

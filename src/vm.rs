@@ -11,7 +11,7 @@
 //!   both backends the same limit;
 //! - function bodies are compiled on their first call and cached in the `FnDecl`.
 
-use crate::ast::{FnDecl, Stmt};
+use crate::ast::{BinOp, FnDecl, Stmt};
 use crate::compile::{compile_function, compile_program, Chunk, Op};
 use crate::error::{Error, Span};
 use crate::gc;
@@ -32,6 +32,8 @@ struct Frame {
     base: usize,
     /// The function and call site, for the return-type check. `None` for the script.
     call: Option<(Rc<FnDecl>, Span)>,
+    /// For closure-free calls: a handle to the call scope, reused via `Env::recycle`.
+    pool_env: Option<EnvRef>,
 }
 
 /// Where to resume if an error is raised inside a `try` block.
@@ -71,6 +73,7 @@ pub fn run_program(stmts: &[Stmt], env: &EnvRef) -> Result<Value, (usize, Error)
             env: Rc::clone(env),
             base: 0,
             call: None,
+            pool_env: None,
         },
     };
     vm.run().map_err(|mut err| {
@@ -188,7 +191,32 @@ impl Vm {
                 Op::Binary(op) => {
                     let r = self.pop();
                     let l = self.pop();
-                    self.stack.push(interp::binary(op, l, r, span)?);
+                    // Inline the common scalar cases; `interp::binary` handles the
+                    // rest (tensors, strings, checked division, error messages).
+                    let out = match (op, l, r) {
+                        (BinOp::Add, Value::Int(a), Value::Int(b)) => match a.checked_add(b) {
+                            Some(v) => Value::Int(v),
+                            None => return Err(rt(span, "integer overflow")),
+                        },
+                        (BinOp::Sub, Value::Int(a), Value::Int(b)) => match a.checked_sub(b) {
+                            Some(v) => Value::Int(v),
+                            None => return Err(rt(span, "integer overflow")),
+                        },
+                        (BinOp::Mul, Value::Int(a), Value::Int(b)) => match a.checked_mul(b) {
+                            Some(v) => Value::Int(v),
+                            None => return Err(rt(span, "integer overflow")),
+                        },
+                        (BinOp::Lt, Value::Int(a), Value::Int(b)) => Value::Bool(a < b),
+                        (BinOp::Le, Value::Int(a), Value::Int(b)) => Value::Bool(a <= b),
+                        (BinOp::Gt, Value::Int(a), Value::Int(b)) => Value::Bool(a > b),
+                        (BinOp::Ge, Value::Int(a), Value::Int(b)) => Value::Bool(a >= b),
+                        (BinOp::Add, Value::Float(a), Value::Float(b)) => Value::Float(a + b),
+                        (BinOp::Sub, Value::Float(a), Value::Float(b)) => Value::Float(a - b),
+                        (BinOp::Mul, Value::Float(a), Value::Float(b)) => Value::Float(a * b),
+                        (BinOp::Div, Value::Float(a), Value::Float(b)) if b != 0.0 => Value::Float(a / b),
+                        (op, l, r) => interp::binary(op, l, r, span)?,
+                    };
+                    self.stack.push(out);
                 }
                 Op::ToBool => {
                     let b = self.pop().is_truthy();
@@ -271,7 +299,25 @@ impl Vm {
                         None => self.frame.ip = t as usize,
                     }
                 }
-                Op::Call(argc) => self.call(argc as usize, span)?,
+                Op::Call(argc) => self.call(argc as usize, span, None)?,
+                Op::CallNamed(argc, spec) => {
+                    let names = Rc::clone(&self.frame.chunk.call_specs[spec as usize]);
+                    self.call(argc as usize, span, Some(&names))?;
+                }
+                Op::PatternTest(i) => {
+                    let value = self.pop();
+                    let pattern = Rc::clone(&self.frame.chunk.patterns[i as usize]);
+                    let ok = crate::match_value::capture(&pattern, &value).is_some();
+                    self.stack.push(Value::Bool(ok));
+                }
+                Op::PatternBind(i, k) => {
+                    let value = self.pop();
+                    let pattern = Rc::clone(&self.frame.chunk.patterns[i as usize]);
+                    let bound = crate::match_value::capture(&pattern, &value)
+                        .and_then(|values| values.get(k as usize).cloned())
+                        .ok_or_else(|| rt(span, "internal error: missing pattern binding"))?;
+                    self.stack.push(bound);
+                }
                 Op::PushTry(target) => self.handlers.push(Handler {
                     frames: self.frames.len(),
                     stack: self.stack.len(),
@@ -291,8 +337,21 @@ impl Vm {
                         return Ok(value); // end of the script
                     };
                     self.stack.truncate(self.frame.base);
-                    self.frame = self.frames.pop().expect("a function frame has a caller");
-                    let value = interp::check_return(&decl, value, call_span)?;
+                    let old = std::mem::replace(
+                        &mut self.frame,
+                        self.frames.pop().expect("a function frame has a caller"),
+                    );
+                    // Drop the frame's scope chain first, then recycle the call scope.
+                    let Frame { env: old_env, pool_env, .. } = old;
+                    drop(old_env);
+                    if let Some(call_env) = pool_env {
+                        Env::recycle(call_env);
+                    }
+                    let value = if decl.ret_ty.is_none() {
+                        value
+                    } else {
+                        interp::check_return(&decl, value, call_span)?
+                    };
                     self.stack.push(value);
                 }
                 Op::Safepoint => gc::maybe_collect(),
@@ -306,50 +365,118 @@ impl Vm {
     }
 
     /// `[callee, args...]`: natives run right away; closures get a new frame.
-    fn call(&mut self, argc: usize, span: Span) -> Result<(), Error> {
-        let args = self.stack.split_off(self.stack.len() - argc);
-        let callee = self.pop();
-        let closure = match callee {
+    fn call(
+        &mut self,
+        argc: usize,
+        span: Span,
+        arg_names: Option<&[Option<Rc<str>>]>,
+    ) -> Result<(), Error> {
+        let base = self.stack.len() - argc;
+        // Move the callee out instead of cloning it; the slot becomes `Nil` and is
+        // discarded together with the arguments.
+        let callee = std::mem::replace(&mut self.stack[base - 1], Value::Nil);
+        match callee {
             Value::Native(native) => {
-                let result = (native.f)(&args).map_err(|msg| rt(span, msg))?;
+                if arg_names.is_some_and(|names| names.iter().any(|n| n.is_some())) {
+                    return Err(rt(span, format!("{}() does not accept named arguments", native.name)));
+                }
+                // Natives read the arguments straight off the stack: no Vec per call.
+                let result = (native.f)(&self.stack[base..]).map_err(|msg| rt(span, msg))?;
+                self.stack.truncate(base - 1);
                 self.stack.push(result);
                 return Ok(());
             }
-            Value::Func(closure) => closure,
-            other => {
-                return Err(rt(
-                    span,
-                    format!("cannot call a value of type {}", other.type_name()),
-                ))
+            Value::Func(closure) => {
+                let decl = Rc::clone(&closure.decl);
+                let has_named = arg_names.is_some_and(|names| names.iter().any(|n| n.is_some()));
+                let all_required = decl.params.iter().all(|p| p.default.is_none());
+                // Fast path: positional call of a function without defaults. Validate
+                // on the stack, then build parameter slots directly (no argument Vec,
+                // no binding-map Vec).
+                if !has_named && all_required {
+                    let n = decl.params.len();
+                    if argc != n {
+                        return Err(rt(span, format!("expected {n} arguments, got {argc}")));
+                    }
+                    for (i, param) in decl.params.iter().enumerate() {
+                        if let Some(ty) = &param.ty {
+                            let arg = &self.stack[base + i];
+                            if !arg.conforms(ty) {
+                                return Err(rt(
+                                    span,
+                                    format!("argument {} expects {ty}, got {}", i + 1, arg.type_name()),
+                                ));
+                            }
+                        }
+                    }
+                    if self.frames.len() >= MAX_CALL_DEPTH {
+                        return Err(interp::depth_exceeded(span));
+                    }
+                    gc::maybe_collect();
+                    let parent = Rc::clone(&closure.env);
+                    let poolable = !decl.body_has_closure();
+                    let env = if poolable {
+                        let env = Env::new_call_pooled(parent, n);
+                        {
+                            let mut scope = env.borrow_mut();
+                            for (i, slot) in scope.slots.iter_mut().enumerate() {
+                                *slot = Some(self.stack[base + i].clone());
+                            }
+                        }
+                        env
+                    } else {
+                        let mut slots: Vec<Option<Value>> = Vec::with_capacity(n);
+                        for i in 0..n {
+                            slots.push(Some(self.stack[base + i].clone()));
+                        }
+                        Env::new_with_slots(Some(parent), slots)
+                    };
+                    let pool_env = if poolable { Some(Rc::clone(&env)) } else { None };
+                    let chunk = Rc::clone(decl.code.get_or_init(|| Rc::new(compile_function(&decl))));
+                    let frame = Frame {
+                        chunk,
+                        ip: 0,
+                        env,
+                        base: base - 1,
+                        call: Some((decl, span)),
+                        pool_env,
+                    };
+                    // Drop the callee and its arguments from the stack.
+                    self.stack.truncate(base - 1);
+                    self.frames.push(std::mem::replace(&mut self.frame, frame));
+                    return Ok(());
+                }
+                // General path: named arguments and/or defaults.
+                let args = self.stack.split_off(base);
+                self.stack.pop();
+                let names: Vec<Option<&str>> = match arg_names {
+                    Some(list) => list.iter().map(|name| name.as_deref()).collect(),
+                    None => Vec::new(),
+                };
+                // Same order of checks as `interp::call_closure`.
+                let bound = interp::validate_call(&decl, &args, &names, span)?;
+                if self.frames.len() >= MAX_CALL_DEPTH {
+                    return Err(interp::depth_exceeded(span));
+                }
+                gc::maybe_collect();
+                let env = Env::new(Some(Rc::clone(&closure.env)));
+                interp::bind_call(&decl, &args, &bound, &env, span)?;
+                let chunk = Rc::clone(decl.code.get_or_init(|| Rc::new(compile_function(&decl))));
+                let frame = Frame {
+                    chunk,
+                    ip: 0,
+                    env,
+                    base: self.stack.len(),
+                    call: Some((decl, span)),
+                    pool_env: None,
+                };
+                self.frames.push(std::mem::replace(&mut self.frame, frame));
+                Ok(())
             }
-        };
-
-        // Same order of checks as `interp::call_closure`.
-        let decl = Rc::clone(&closure.decl);
-        interp::check_args(&decl, &args, span)?;
-        // Every frame except the script's is an active Gloam call, so `frames.len()`
-        // (suspended frames, script included) is the current call depth.
-        if self.frames.len() >= MAX_CALL_DEPTH {
-            return Err(interp::depth_exceeded(span));
+            other => Err(rt(
+                span,
+                format!("cannot call a value of type {}", other.type_name()),
+            )),
         }
-        gc::maybe_collect();
-
-        let env = Env::new(Some(Rc::clone(&closure.env)));
-        {
-            let mut scope = env.borrow_mut();
-            for (i, arg) in args.into_iter().enumerate() {
-                scope.define(i as u32, arg);
-            }
-        }
-        let chunk = Rc::clone(decl.code.get_or_init(|| Rc::new(compile_function(&decl))));
-        let frame = Frame {
-            chunk,
-            ip: 0,
-            env,
-            base: self.stack.len(),
-            call: Some((decl, span)),
-        };
-        self.frames.push(std::mem::replace(&mut self.frame, frame));
-        Ok(())
     }
 }

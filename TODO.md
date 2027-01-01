@@ -38,13 +38,13 @@
 ## 阶段 v0.3 — 让日常脚本写得动（语言核心）
 
 - [x] **字符串补全**：`s[i..j]` 切片、`ends_with`、`upper`/`lower`、`find`/`index_of`、`join(xs, sep)`、`chars(s)`、`repeat`、`ord`/`chr`（`pad` 待补）
-- [ ] **正则**：`std/regex` 模块（`match`/`find_all`/`replace`，RE2 风格子集，避免回溯爆炸），不放进核心语法
+- [x] **正则**：`std/regex` 模块（`is_match`/`find`/`find_all`/`replace`/`split`，派克 VM 线性时间，无回溯爆炸），不放进核心语法
 - [x] **集合补全**：`delete(m, k)`、`values(m)`、`entries(m)`、列表切片 `xs[1..3]`、`concat`、`unique`、`zip`、`enumerate`、`sort_by(xs, cmp)`
 - [x] **数学内置**：`abs`、`floor`、`ceil`、`round`、`sqrt`、`pow`，位运算 `& | ^ << >>`
 - [x] **`datetime` 类型**：像 `duration` 一样独立于数字；`now()`、`parse_time`/`format_time`、`sleep(d)`（`duration` 增加 `us`/`day` 待补）
-- [ ] **命名参数与默认值**：`fn serve(port: int = 8080, host: str = "127.0.0.1")`（同时服务 `ai.*` 调用，见 S1）
+- [x] **命名参数与默认值**：`fn serve(port: int = 8080, host: str = "127.0.0.1")`（`struct` 构造与 `std/*` 模块的 Gloam 包装函数同样支持命名参数；原生内置函数不支持）
 - [x] **管道操作符 `|>`**：`read_lines(p) |> filter(fn(l) => l.contains("ERROR")) |> len()`
-- [ ] **结构化 `match`**：在现有日志行模板之外支持值模式：字面量、列表 `[first, ..rest]`、字典/struct 解构（与 S1 合并推进）
+- [x] **结构化 `match`**：在现有日志行模板之外支持值模式：字面量、列表 `[first, ..rest]`、字典/struct 解构、带负载 enum（穷尽性检查；守卫/或模式待做）
 - [ ] **资源释放**：`defer { ... }` 或 `try ... finally`，保证文件句柄等在出错时也关闭
 - [ ] **流式读取**：`for line in file_lines(path)`（或迭代器协议），大文件不再整份读入内存
 - [ ] **错误信息更友好**：未定义键/索引/越界统一带代码位置与候选建议（与 P0 错误码共用）
@@ -75,7 +75,7 @@
 - [ ] **LSP**：补全、跳转、诊断、格式化；提供 VS Code 扩展与 TextMate 语法高亮
 - [ ] **调试**：`gloam --inspect` 断点/单步（基于 VM 指令到源码位置的映射），至少支持出错时查看栈帧和局部变量
 - [ ] **任务运行器**：`gloam.toml` 写 `[tasks] build = "..."`，`gloam task build`，覆盖常见 Makefile 场景
-- [ ] **性能**：字符串拼接与循环优化、常量折叠、内联缓存；目标：百万行日志/CSV 秒级处理
+- [x] **性能**：循环环境复用、调用快速路径/环境池化、内联算术、AVX2 GEMM（f64/f32）、`nn.f32()`；百万行日志/CSV 已达秒级
 - [ ] **并发（后置）**：`spawn` + channel 或 async，等真实需求出现再做，不提前复杂化
 
 ## 典型场景示例（补齐 `examples/`）
@@ -281,7 +281,7 @@ Rust 后端：Candle + CUDA（线代 / 卷积 / attention / 归约）
   - tools：`gloam_check`、`gloam_run`（走沙箱）、`gloam_repl`（持久会话）
   - resources：语言参考 / 示例脚本；prompts："写 gloam 脚本"模板
   - 新增：`src/bin/gloam-mcp.rs`
-- [ ] **常用系统内置函数**：`env()`、当前时间/日期格式化、目录列举、`fail` 之外的结构化错误、正则（`env`/`exec`/`mkdir`/`exists`/`read_csv`/`read_jsonl`/`write_jsonl` 已加；目录列举与正则待做）
+- [ ] **常用系统内置函数**：`env()`、当前时间/日期格式化、目录列举、`fail` 之外的结构化错误、正则（`env`/`exec`/`mkdir`/`exists`/`read_csv`/`read_jsonl`/`write_jsonl`/`std/regex` 已加；目录列举待做）
   - 涉及：`src/builtins.rs`（`NATIVES` + `check_call` 类型规则）
 
 ## P2 — 可选 `std/ai` 模块
@@ -325,8 +325,8 @@ Rust 后端：Candle + CUDA（线代 / 卷积 / attention / 归约）
 - [ ] **污点标记 taint**：日志/网页/AI 输出为 tainted；进入 `ai.ask` 只能作数据块插入（防提示注入），进入 `write_file` 等需显式 `trust(...)`
 - [ ] **类型化空洞 `??`**：`fn f(x: str) -> Incident => ??`
   - `gloam check --holes --json` 输出空洞的期望类型、可用变量、上下文，供 LLM/人补全
-- [ ] **结构化值模式匹配**：`match` 支持对 JSON/嵌套结构的解构（`{kind: "error", service: name}`、`[first, ..rest]`），配合带负载 enum
-- [ ] **命名参数 / 默认值**：`ai.extract(text, schema: Incident, temperature: 0.0)` 减少顺序错误
+- [x] **结构化值模式匹配**：`match` 支持对 JSON/嵌套结构的解构（`{kind: "error", service: name}`、`[first, ..rest]`），配合带负载 enum
+- [x] **命名参数 / 默认值**：`ai.extract(text: text, schema: Incident)` 减少顺序错误（`std/ai` 等模块的 Gloam 包装函数已支持）
 - [ ] **管道操作符 `|>`**：`read_lines(p) |> map(from_json) |> filter(fn(x) => x.score > 0.8) |> len()`
 
 ## S2 — 编译器 / 运行时作为反馈器

@@ -47,9 +47,49 @@ struct Node {
     backward: Box<dyn Fn(&[f64]) -> Vec<Vec<f64>>>,
 }
 
+/// Element storage. `F32` is used while `nn.f32()` mode is on: weights and
+/// activations take half the memory and matrix products use the 8-wide AVX2
+/// f32 kernel; scalar/elementwise ops still compute in `f64` and store back as f32.
+pub enum Storage {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+}
+
+impl Storage {
+    fn as_f64_vec(&self) -> Vec<f64> {
+        match self {
+            Storage::F64(v) => v.clone(),
+            Storage::F32(v) => v.iter().map(|&x| x as f64).collect(),
+        }
+    }
+
+    fn as_f32_vec(&self) -> Vec<f32> {
+        match self {
+            Storage::F32(v) => v.clone(),
+            Storage::F64(v) => v.iter().map(|&x| x as f32).collect(),
+        }
+    }
+}
+
+thread_local! {
+    /// `nn.f32()` mode: new tensors store f32 and matrix products use the f32 kernel.
+    static F32_MODE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Switch tensor creation between f32 storage (smaller, faster products) and the
+/// default f64 storage. Existing tensors keep their own storage; values are
+/// converted on read.
+pub fn set_f32_mode(on: bool) {
+    F32_MODE.with(|flag| flag.set(on));
+}
+
+pub fn f32_mode() -> bool {
+    F32_MODE.with(|flag| flag.get())
+}
+
 pub struct Tensor {
     pub shape: Vec<usize>,
-    data: RefCell<Vec<f64>>,
+    data: RefCell<Storage>,
     pub requires_grad: bool,
     node: Option<Rc<Node>>,
 }
@@ -72,19 +112,29 @@ impl Tensor {
         self.shape.len()
     }
 
-    /// A snapshot of the flat data.
+    /// A snapshot of the flat data as f64 (f32 storage is widened).
     pub fn values(&self) -> Vec<f64> {
-        self.data.borrow().clone()
+        self.data.borrow().as_f64_vec()
     }
 
-    /// Replace the data in place (same element count). Used by optimizers.
+    /// A snapshot of the flat data as f32 (f64 storage is narrowed).
+    pub fn values_f32(&self) -> Vec<f32> {
+        self.data.borrow().as_f32_vec()
+    }
+
+    /// Replace the data in place (same element count), keeping the storage type.
+    /// Used by optimizers.
     pub fn set_values(&self, values: Vec<f64>) {
         debug_assert_eq!(values.len(), self.numel());
-        *self.data.borrow_mut() = values;
+        let mut data = self.data.borrow_mut();
+        match &mut *data {
+            Storage::F64(v) => *v = values,
+            Storage::F32(v) => *v = values.into_iter().map(|x| x as f32).collect(),
+        }
     }
 
     pub fn same_values(&self, other: &Tensor) -> bool {
-        self.shape == other.shape && *self.data.borrow() == *other.data.borrow()
+        self.shape == other.shape && self.values() == other.values()
     }
 }
 
@@ -96,7 +146,7 @@ impl fmt::Debug for Tensor {
 
 impl fmt::Display for Tensor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let data = self.data.borrow();
+        let data = self.values();
         if self.shape.is_empty() {
             return write!(f, "tensor({})", fmt_num(data[0]));
         }
@@ -142,9 +192,29 @@ fn write_nested(
 
 fn raw(shape: Vec<usize>, data: Vec<f64>, requires_grad: bool, node: Option<Rc<Node>>) -> TensorRef {
     debug_assert_eq!(shape_size(&shape), data.len());
+    let storage = if f32_mode() {
+        Storage::F32(data.into_iter().map(|x| x as f32).collect())
+    } else {
+        Storage::F64(data)
+    };
     Rc::new(Tensor {
         shape,
-        data: RefCell::new(data),
+        data: RefCell::new(storage),
+        requires_grad,
+        node,
+    })
+}
+
+fn raw_f32(shape: Vec<usize>, data: Vec<f32>, requires_grad: bool, node: Option<Rc<Node>>) -> TensorRef {
+    debug_assert_eq!(shape_size(&shape), data.len());
+    let storage = if f32_mode() {
+        Storage::F32(data)
+    } else {
+        Storage::F64(data.into_iter().map(|x| x as f64).collect())
+    };
+    Rc::new(Tensor {
+        shape,
+        data: RefCell::new(storage),
         requires_grad,
         node,
     })
@@ -203,6 +273,183 @@ fn make(
         let node = Rc::new(Node { inputs, backward });
         raw(shape, data, true, Some(node))
     }
+}
+
+/// Like [`make`], for a result already computed in f32.
+fn make_f32(
+    shape: Vec<usize>,
+    data: Vec<f32>,
+    inputs: Vec<TensorRef>,
+    backward: Box<dyn Fn(&[f64]) -> Vec<Vec<f64>>>,
+) -> TensorRef {
+    if inputs.is_empty() || !grad_enabled() {
+        raw_f32(shape, data, false, None)
+    } else {
+        let node = Rc::new(Node { inputs, backward });
+        raw_f32(shape, data, true, Some(node))
+    }
+}
+
+// ---------------------------------------------------------------- f32 fast paths
+
+fn f32_to_f64(v: &[f32]) -> Vec<f64> {
+    v.iter().map(|&x| x as f64).collect()
+}
+
+fn f64_to_f32(v: &[f64]) -> Vec<f32> {
+    v.iter().map(|&x| x as f32).collect()
+}
+
+fn transpose_f32_into(src: &[f32], rows: usize, cols: usize, dst: &mut [f32]) {
+    const BLOCK: usize = 32;
+    let mut ii = 0;
+    while ii < rows {
+        let i_end = (ii + BLOCK).min(rows);
+        let mut jj = 0;
+        while jj < cols {
+            let j_end = (jj + BLOCK).min(cols);
+            for i in ii..i_end {
+                for j in jj..j_end {
+                    unsafe {
+                        *dst.get_unchecked_mut(j * rows + i) = *src.get_unchecked(i * cols + j);
+                    }
+                }
+            }
+            jj = j_end;
+        }
+        ii = i_end;
+    }
+}
+
+fn matmul_f32_tensors(a: &TensorRef, b: &TensorRef, m: usize, k: usize, n: usize) -> TensorRef {
+    let av = a.values_f32();
+    let bv = b.values_f32();
+    let mut data = vec![0.0f32; m * n];
+    crate::gemm::matmul_f32(&av, m, k, &bv, n, &mut data);
+    let a_req = a.requires_grad && grad_enabled();
+    let b_req = b.requires_grad && grad_enabled();
+    let mut inputs = Vec::new();
+    if a_req {
+        inputs.push(Rc::clone(a));
+    }
+    if b_req {
+        inputs.push(Rc::clone(b));
+    }
+    let av_for_b = if b_req { av } else { Vec::new() };
+    let bv_for_a = if a_req { bv } else { Vec::new() };
+    let backward = move |g64: &[f64]| {
+        let g = f64_to_f32(g64);
+        let mut out = Vec::new();
+        if a_req {
+            let mut bt = vec![0.0f32; n * k];
+            transpose_f32_into(&bv_for_a, k, n, &mut bt);
+            let mut ga = vec![0.0f32; m * k];
+            crate::gemm::matmul_f32(&g, m, n, &bt, k, &mut ga);
+            out.push(f32_to_f64(&ga));
+        }
+        if b_req {
+            let mut at = vec![0.0f32; k * m];
+            transpose_f32_into(&av_for_b, m, k, &mut at);
+            let mut gb = vec![0.0f32; k * n];
+            crate::gemm::matmul_f32(&at, k, m, &g, n, &mut gb);
+            out.push(f32_to_f64(&gb));
+        }
+        out
+    };
+    make_f32(vec![m, n], data, inputs, Box::new(backward))
+}
+
+fn matmul_t_f32_tensors(a: &TensorRef, b: &TensorRef, m: usize, k: usize, n: usize) -> TensorRef {
+    let av = a.values_f32();
+    let bv = b.values_f32();
+    let mut bt = vec![0.0f32; k * n];
+    transpose_f32_into(&bv, n, k, &mut bt);
+    let mut data = vec![0.0f32; m * n];
+    crate::gemm::matmul_f32(&av, m, k, &bt, n, &mut data);
+    let a_req = a.requires_grad && grad_enabled();
+    let b_req = b.requires_grad && grad_enabled();
+    let mut inputs = Vec::new();
+    if a_req {
+        inputs.push(Rc::clone(a));
+    }
+    if b_req {
+        inputs.push(Rc::clone(b));
+    }
+    let av_for_b = if b_req { av } else { Vec::new() };
+    let bv_for_a = if a_req { bv } else { Vec::new() };
+    let backward = move |g64: &[f64]| {
+        let g = f64_to_f32(g64);
+        let mut out = Vec::new();
+        if a_req {
+            let mut ga = vec![0.0f32; m * k];
+            crate::gemm::matmul_f32(&g, m, n, &bv_for_a, k, &mut ga);
+            out.push(f32_to_f64(&ga));
+        }
+        if b_req {
+            let mut gt = vec![0.0f32; n * m];
+            transpose_f32_into(&g, m, n, &mut gt);
+            let mut gb = vec![0.0f32; n * k];
+            crate::gemm::matmul_f32(&gt, n, m, &av_for_b, k, &mut gb);
+            out.push(f32_to_f64(&gb));
+        }
+        out
+    };
+    make_f32(vec![m, n], data, inputs, Box::new(backward))
+}
+
+fn linear_f32_tensors(x: &TensorRef, w: &TensorRef, b: &TensorRef, m: usize, k: usize, n: usize) -> TensorRef {
+    let xv = x.values_f32();
+    let wv = w.values_f32();
+    let bv = b.values();
+    let mut wt = vec![0.0f32; k * n];
+    transpose_f32_into(&wv, n, k, &mut wt);
+    let mut data = vec![0.0f32; m * n];
+    crate::gemm::matmul_f32(&xv, m, k, &wt, n, &mut data);
+    for (idx, value) in data.iter_mut().enumerate() {
+        *value += bv[idx % n] as f32;
+    }
+    let x_req = x.requires_grad && grad_enabled();
+    let w_req = w.requires_grad && grad_enabled();
+    let b_req = b.requires_grad && grad_enabled();
+    let mut inputs = Vec::new();
+    if x_req {
+        inputs.push(Rc::clone(x));
+    }
+    if w_req {
+        inputs.push(Rc::clone(w));
+    }
+    if b_req {
+        inputs.push(Rc::clone(b));
+    }
+    let xv_for_w = if w_req { xv } else { Vec::new() };
+    let wv_for_x = if x_req { wv } else { Vec::new() };
+    let backward = move |g64: &[f64]| {
+        let g = f64_to_f32(g64);
+        let mut out = Vec::new();
+        if x_req {
+            let mut gx = vec![0.0f32; m * k];
+            crate::gemm::matmul_f32(&g, m, n, &wv_for_x, k, &mut gx);
+            out.push(f32_to_f64(&gx));
+        }
+        if w_req {
+            let mut gt = vec![0.0f32; n * m];
+            transpose_f32_into(&g, m, n, &mut gt);
+            let mut gw = vec![0.0f32; n * k];
+            crate::gemm::matmul_f32(&gt, n, m, &xv_for_w, k, &mut gw);
+            out.push(f32_to_f64(&gw));
+        }
+        if b_req {
+            let mut gb = vec![0.0f64; n];
+            for row in g64.chunks(n) {
+                for (acc, &v) in gb.iter_mut().zip(row) {
+                    *acc += v;
+                }
+            }
+            out.push(gb);
+        }
+        out
+    };
+    make_f32(vec![m, n], data, inputs, Box::new(backward))
 }
 
 // ---------------------------------------------------------------- broadcasting
@@ -396,6 +643,9 @@ pub fn matmul(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String> {
             fmt_shape(&b.shape)
         ));
     }
+    if f32_mode() {
+        return Ok(matmul_f32_tensors(a, b, m, k, n));
+    }
     let av = a.values();
     let bv = b.values();
     let mut data = vec![0.0; m * n];
@@ -452,6 +702,9 @@ pub fn matmul_t(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String> {
             fmt_shape(&a.shape),
             fmt_shape(&b.shape)
         ));
+    }
+    if f32_mode() {
+        return Ok(matmul_t_f32_tensors(a, b, m, k, n));
     }
     let av = a.values();
     let bv = b.values();
@@ -516,6 +769,9 @@ pub fn linear(x: &TensorRef, w: &TensorRef, b: &TensorRef) -> Result<TensorRef, 
             "linear: bias {} does not match output width {n}",
             fmt_shape(&b.shape)
         ));
+    }
+    if f32_mode() {
+        return Ok(linear_f32_tensors(x, w, b, m, k, n));
     }
     let xv = x.values();
     let wv = w.values();
@@ -883,6 +1139,85 @@ pub fn swap_last(a: &TensorRef) -> Result<TensorRef, String> {
     permute(a, &order)
 }
 
+fn batched_matmul_f32_tensors(
+    a: &TensorRef,
+    b: &TensorRef,
+    lead: Vec<usize>,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> TensorRef {
+    let batch = shape_size(&lead);
+    let av = a.values_f32();
+    let bv = b.values_f32();
+    let mut data = vec![0.0f32; batch * m * n];
+    for bi in 0..batch {
+        let (ab, bb, cb) = (bi * m * k, bi * k * n, bi * m * n);
+        crate::gemm::matmul_f32_serial(
+            &av[ab..ab + m * k],
+            m,
+            k,
+            &bv[bb..bb + k * n],
+            n,
+            &mut data[cb..cb + m * n],
+        );
+    }
+    let a_req = a.requires_grad && grad_enabled();
+    let b_req = b.requires_grad && grad_enabled();
+    let mut inputs = Vec::new();
+    if a_req {
+        inputs.push(Rc::clone(a));
+    }
+    if b_req {
+        inputs.push(Rc::clone(b));
+    }
+    let av_b = if b_req { av } else { Vec::new() };
+    let bv_b = if a_req { bv } else { Vec::new() };
+    let backward = move |g64: &[f64]| {
+        let g = f64_to_f32(g64);
+        let mut out = Vec::new();
+        if a_req {
+            let mut bt = vec![0.0f32; n * k];
+            let mut ga = vec![0.0f32; batch * m * k];
+            for bi in 0..batch {
+                let (gb, bb, ab) = (bi * m * n, bi * k * n, bi * m * k);
+                transpose_f32_into(&bv_b[bb..bb + k * n], k, n, &mut bt);
+                crate::gemm::matmul_f32_serial(
+                    &g[gb..gb + m * n],
+                    m,
+                    n,
+                    &bt,
+                    k,
+                    &mut ga[ab..ab + m * k],
+                );
+            }
+            out.push(f32_to_f64(&ga));
+        }
+        if b_req {
+            let mut at = vec![0.0f32; k * m];
+            let mut gb = vec![0.0f32; batch * k * n];
+            for bi in 0..batch {
+                let (cg, ab, bb) = (bi * m * n, bi * m * k, bi * k * n);
+                transpose_f32_into(&av_b[ab..ab + m * k], m, k, &mut at);
+                crate::gemm::matmul_f32_serial(
+                    &at,
+                    k,
+                    m,
+                    &g[cg..cg + m * n],
+                    n,
+                    &mut gb[bb..bb + k * n],
+                );
+            }
+            out.push(f32_to_f64(&gb));
+        }
+        out
+    };
+    let mut out_shape = lead;
+    out_shape.push(m);
+    out_shape.push(n);
+    make_f32(out_shape, data, inputs, Box::new(backward))
+}
+
 /// Matrix multiply over the last two axes with shared leading batch dimensions:
 /// `[..., M, K] @ [..., K, N] -> [..., M, N]`.
 pub fn batched_matmul(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String> {
@@ -910,6 +1245,9 @@ pub fn batched_matmul(a: &TensorRef, b: &TensorRef) -> Result<TensorRef, String>
             fmt_shape(&a.shape),
             fmt_shape(&b.shape)
         ));
+    }
+    if f32_mode() {
+        return Ok(batched_matmul_f32_tensors(a, b, lead, m, k, n));
     }
     let batch = shape_size(&lead);
     let av = a.values();

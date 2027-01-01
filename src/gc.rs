@@ -59,6 +59,9 @@ thread_local! {
             threshold: MIN_THRESHOLD,
         })
     };
+    /// Set once enough containers were allocated; lets `maybe_collect` (called at
+    /// every loop iteration) skip the `HEAP` borrow in the common case.
+    static DUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn register(handle: Handle) {
@@ -66,6 +69,9 @@ fn register(handle: Handle) {
         let mut heap = heap.borrow_mut();
         heap.handles.push(handle);
         heap.allocated += 1;
+        if heap.allocated >= heap.threshold {
+            DUE.with(|due| due.set(true));
+        }
     });
 }
 
@@ -87,12 +93,9 @@ pub fn track_map(map: &MapRef) {
 
 /// Collect if enough containers were created since the last run. Called at safe
 /// points: function calls and loop iterations.
+#[inline]
 pub fn maybe_collect() {
-    let due = HEAP.with(|heap| {
-        let heap = heap.borrow();
-        heap.allocated >= heap.threshold
-    });
-    if due {
+    if DUE.with(|due| due.get()) {
         collect();
     }
 }
@@ -221,6 +224,7 @@ fn reregister(live: &[Live], keep: impl Fn(usize) -> bool) {
         heap.allocated = 0;
         heap.threshold = MIN_THRESHOLD.max(count * 2);
     });
+    DUE.with(|due| due.set(false));
 }
 
 /// Run a full collection; returns the number of containers freed.
